@@ -38,6 +38,8 @@ func (a *App) contextCmd() *cobra.Command {
 			"the work takes.\n\n" +
 			"Weekly rates are NOT included — a local estimate produces hours, and\n" +
 			"cost stays server-side.\n\n" +
+			"It also writes the project's context documents — what the team keeps on\n" +
+			"the Context tab — into ./" + ContextDir + "/context (see `fulcrum docs pull`).\n\n" +
 			"--without-estimates writes the same context with every feature's sizing\n" +
 			"withheld, for estimating a card before seeing what it is estimated at.\n" +
 			"It gives up the inventory's anchors to get that; run without the flag\n" +
@@ -68,7 +70,11 @@ func (a *App) runContext(projectRef, into string, withoutEstimates bool) error {
 	if err != nil {
 		return err
 	}
-	return a.writeContext(client, project.ID, into, withoutEstimates)
+	if err := a.writeContext(client, project.ID, into, withoutEstimates); err != nil {
+		return err
+	}
+	a.contextDocumentsAfterContext(client, project.ID, into)
+	return nil
 }
 
 // writeContext fetches a project's context and writes it into

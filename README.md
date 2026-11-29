@@ -87,6 +87,53 @@ Scripted setups skip `login` entirely — the Ruby reference client's exact
 four env vars work here too: `FULCRUM_URL`, `FULCRUM_API_TOKEN`,
 `FULCRUM_ORG_ID`, `FULCRUM_SKILLS_DIR`.
 
+## Project context documents
+
+A project's **Context** tab holds the markdown its people and agents work
+from. Every document there has one source: written in Fulcrum, or mirrored
+read-only from a repository. Nothing syncs both ways.
+
+**Mirror a repository's files** from CI on every merge to main. List them in
+`.fulcrum-docs.json` at the repository root and commit it. It cannot live in
+`.fulcrum/`, which `fulcrum context` keeps out of version control:
+
+```json
+{
+  "project": 44,
+  "documents": [
+    "CLAUDE.md",
+    {"path": "AGENTS.md", "title": "Agent rules"},
+    "docs/decisions/**/*.md"
+  ]
+}
+```
+
+```sh
+fulcrum docs push --yes   # GITHUB_REPOSITORY and GITHUB_SHA name the source
+```
+
+A push replaces the mirrored set, so a file no longer listed is archived in
+Fulcrum. A listed file that is missing, a glob that matches nothing, or a file
+over 512 KB stops the push before anything is sent. `--dry-run` shows what
+would go.
+
+**Read them locally.** `fulcrum context` (or `fulcrum docs pull`) writes the
+documents written in Fulcrum, and the generated project digest, to
+`.fulcrum/context/<slug>.md`. Mirrored documents are skipped, because their
+source is the repository. A file you edited is never written over.
+
+**Propose an edit** with `fulcrum docs propose .fulcrum/context/<slug>.md
+--note "why"`. It sends the body with the digest it was pulled at, so the
+reviewer can see whether it was made against the current version. Nothing
+changes until a person applies it on the Context tab. A markdown file you
+wrote there yourself proposes a new document.
+
+The MCP bridge tells the agents it serves to use the same knowledge. They
+check accepted project notes and context documents before making a call, and
+propose a note when a rule is stated, a choice is made, or a non-obvious
+failure is explained. Facts about one person's machine stay in that agent's
+own memory.
+
 ## Agent time and tokens
 
 `fulcrum mcp install` registers the MCP bridge and a hook that records an

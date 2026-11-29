@@ -387,6 +387,97 @@ func (c *Client) PushArchitecture(ctx context.Context, projectID int64, facts ma
 	return receipt, nil
 }
 
+// ContextDocument is one of a project's shared context documents: markdown the
+// team keeps on the project's Context tab. Source is "fulcrum" (edited in the
+// app), "repo" (mirrored read-only from a repository) or "generated" (written
+// by Fulcrum itself, like the project digest). Digest is the SHA-256 of
+// Content, the identity a proposed edit quotes as its base.
+type ContextDocument struct {
+	Slug       string  `json:"slug"`
+	Title      string  `json:"title"`
+	Source     string  `json:"source"`
+	Path       *string `json:"path"`
+	Repository *string `json:"repository"`
+	Commit     *string `json:"commit"`
+	Version    int     `json:"version"`
+	Digest     string  `json:"digest"`
+	UpdatedAt  string  `json:"updated_at"`
+	Content    string  `json:"content"`
+}
+
+// MirrorDocument is one repository file in a mirror push.
+type MirrorDocument struct {
+	Path    string `json:"path"`
+	Title   string `json:"title,omitempty"`
+	Content string `json:"content"`
+}
+
+// MirrorReceipt counts what a mirror push did to the repo-sourced set.
+type MirrorReceipt struct {
+	ProjectID int64 `json:"project_id"`
+	Created   int   `json:"created"`
+	Updated   int   `json:"updated"`
+	Unchanged int   `json:"unchanged"`
+	Archived  int   `json:"archived"`
+}
+
+// ContextProposalReceipt is the response to a proposed context document edit.
+type ContextProposalReceipt struct {
+	ID          int64  `json:"id"`
+	Status      string `json:"status"`
+	Document    string `json:"document"`
+	NewDocument bool   `json:"new_document"`
+	Stale       bool   `json:"stale"`
+}
+
+// ContextDocuments reads every active context document on a project, with
+// content, for writing into a checkout.
+func (c *Client) ContextDocuments(ctx context.Context, projectID int64) ([]ContextDocument, error) {
+	res, err := c.get(ctx, fmt.Sprintf("/api/agent_context/projects/%d/context_documents", projectID), "")
+	if err != nil {
+		return nil, err
+	}
+	var payload struct {
+		Documents []ContextDocument `json:"documents"`
+	}
+	if err := json.Unmarshal(res.Body, &payload); err != nil {
+		return nil, fmt.Errorf("decode context documents: %w", err)
+	}
+	return payload.Documents, nil
+}
+
+// MirrorContextDocuments replaces the project's repo-sourced documents with
+// these files. The server archives any repo document this push no longer
+// names, so the set sent must be the whole set.
+func (c *Client) MirrorContextDocuments(ctx context.Context, projectID int64, repository, commit string, documents []MirrorDocument) (*MirrorReceipt, error) {
+	receipt := &MirrorReceipt{}
+	payload := map[string]any{"repository": repository, "documents": documents}
+	if commit != "" {
+		payload["commit"] = commit
+	}
+	if err := c.post(ctx, fmt.Sprintf("/api/agent_context/projects/%d/context_documents/mirror", projectID), payload, receipt); err != nil {
+		return nil, err
+	}
+	return receipt, nil
+}
+
+// ProposeContextDocument files an edit for a person to review. document is a
+// slug or title; one that does not exist proposes a new document.
+func (c *Client) ProposeContextDocument(ctx context.Context, projectID int64, document, content, baseDigest, note string) (*ContextProposalReceipt, error) {
+	receipt := &ContextProposalReceipt{}
+	payload := map[string]any{"document": document, "content": content}
+	if baseDigest != "" {
+		payload["base_digest"] = baseDigest
+	}
+	if note != "" {
+		payload["note"] = note
+	}
+	if err := c.post(ctx, fmt.Sprintf("/api/agent_context/projects/%d/context_documents/proposals", projectID), payload, receipt); err != nil {
+		return nil, err
+	}
+	return receipt, nil
+}
+
 // InsecureBaseURL reports whether the base URL sends the token over
 // plaintext HTTP to a non-local host — the one configuration worth a
 // warning on every run.

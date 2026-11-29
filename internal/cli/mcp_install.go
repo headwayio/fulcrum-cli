@@ -26,6 +26,12 @@ func (a *App) mcpInstallCmd() *cobra.Command {
 			"hooks are deliberately NOT shared that way — Claude Code's goes in\n" +
 			".claude/settings.local.json and OMP's in ~/.omp/agent/hooks/post/ —\n" +
 			"because they name this machine's own binary.\n\n" +
+			"The bridge itself tells every agent it serves how to use the project's\n" +
+			"shared knowledge — check accepted project notes and context documents\n" +
+			"before making a call, and propose a note when a rule is stated, a choice is\n" +
+			"made, or a non-obvious failure is explained. Those are MCP server\n" +
+			"instructions, sent when the harness connects, so nothing is written into\n" +
+			"CLAUDE.md or AGENTS.md for them, and they follow the tools the server has.\n\n" +
 			"An entry that already exists is left exactly as it is.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {

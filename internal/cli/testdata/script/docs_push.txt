@@ -1,0 +1,82 @@
+# docs push mirrors the files .fulcrum-docs.json lists into the project's
+# Context tab. Everything that would be sent is summarized first; a push
+# REPLACES the mirrored set; bad input stops it before anything is sent.
+
+# A dry run summarizes without touching the server.
+fulcrum docs push --dir $WORK/repo --dry-run --repository acme/web --commit abc1234def5678
+grep 'Mirror 3 files from acme/web @ abc1234def' $WORK/last-stdout.txt
+grep 'CLAUDE.md' $WORK/last-stdout.txt
+grep 'AGENTS.md .*"Agent rules"' $WORK/last-stdout.txt
+grep 'docs/decisions/0001-weekly.md' $WORK/last-stdout.txt
+! grep 'notes.txt' $WORK/last-stdout.txt
+grep 'nothing else leaves this machine' $WORK/last-stdout.txt
+grep 'Dry run: nothing pushed' $WORK/last-stdout.txt
+srv docs-mirrored
+
+# Declining sends nothing.
+fulcrum -in decline.txt docs push --dir $WORK/repo --repository acme/web --commit abc1234
+grep 'Nothing pushed' $WORK/last-stdout.txt
+srv docs-mirrored
+
+# The project comes from the config; accepting mirrors the whole set.
+fulcrum -in accept.txt docs push --dir $WORK/repo --repository acme/web --commit abc1234
+grep 'Mirror into project 1 \(Acme App\)' $WORK/last-stdout.txt
+grep 'Mirrored into project 1: 3 created, 0 updated, 0 unchanged, 0 archived' $WORK/last-stdout.txt
+srv docs-mirrored AGENTS.md CLAUDE.md docs/decisions/0001-weekly.md
+
+# A file the config no longer lists is archived; unchanged files stay unchanged.
+cp $WORK/smaller.json $WORK/repo/.fulcrum-docs.json
+fulcrum docs push --yes --dir $WORK/repo --repository acme/web --commit def5678
+grep 'Mirrored into project 1: 0 created, 0 updated, 2 unchanged, 1 archived' $WORK/last-stdout.txt
+srv docs-mirrored AGENTS.md CLAUDE.md
+
+# --project wins over the config.
+fulcrum docs push --yes --project 'Fulcrum Website' --dir $WORK/repo --repository acme/web
+grep 'Mirrored into project 3' $WORK/last-stdout.txt
+
+# A listed file that does not exist stops the push before it sends anything:
+# pushing without it would archive it in Fulcrum with nobody deciding that.
+cp $WORK/missing.json $WORK/repo/.fulcrum-docs.json
+fulcrum -code 2 docs push --yes --dir $WORK/repo
+grep 'GONE.md is listed but is not a file in this checkout' $WORK/last-stderr.txt
+srv docs-mirrored AGENTS.md CLAUDE.md
+
+# A glob that matches nothing is refused too.
+cp $WORK/noglob.json $WORK/repo/.fulcrum-docs.json
+fulcrum -code 2 docs push --yes --dir $WORK/repo
+grep 'adr/\*\*/\*.md matches no files' $WORK/last-stderr.txt
+
+# No config says how to start one.
+fulcrum -code 2 docs push --yes --dir $WORK/empty
+grep 'no .fulcrum-docs.json — create it' $WORK/last-stderr.txt
+
+-- repo/.fulcrum-docs.json --
+{
+  "project": "Acme App",
+  "documents": [
+    "CLAUDE.md",
+    {"path": "AGENTS.md", "title": "Agent rules"},
+    "docs/**/*.md"
+  ]
+}
+-- repo/CLAUDE.md --
+# Rules
+
+Run the suite.
+-- repo/AGENTS.md --
+# Agents
+-- repo/docs/decisions/0001-weekly.md --
+# Weekly releases
+-- repo/docs/notes.txt --
+not markdown
+-- smaller.json --
+{"project": "Acme App", "documents": ["CLAUDE.md", "AGENTS.md"]}
+-- missing.json --
+{"project": "Acme App", "documents": ["GONE.md"]}
+-- noglob.json --
+{"project": "Acme App", "documents": ["adr/**/*.md"]}
+-- empty/.keep --
+-- decline.txt --
+n
+-- accept.txt --
+y

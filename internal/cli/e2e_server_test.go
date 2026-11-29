@@ -34,6 +34,11 @@ type fixtureServer struct {
 	// failTelemetryPost, when set, refuses that telemetry post (1 is the
 	// next one to arrive) once, recording none of its turns.
 	failTelemetryPost int
+	// The project's context documents (FULC-120): what a pull reads, what a
+	// mirror push replaced, and the proposals filed against them.
+	contextDocs      []map[string]any
+	mirrored         map[string]string
+	contextProposals []map[string]any
 }
 
 const fixtureToken = "corpus-token"
@@ -49,6 +54,7 @@ func corpusFile(parts ...string) []byte {
 func newFixtureServer() *fixtureServer {
 	f := &fixtureServer{nextID: 101, overrides: map[string]string{}}
 	mux := http.NewServeMux()
+	f.registerContextDocuments(mux)
 
 	mux.HandleFunc("GET /api/agent_context/skills", func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()

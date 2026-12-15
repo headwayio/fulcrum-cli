@@ -37,7 +37,7 @@ type fixtureServer struct {
 	// The project's context documents (FULC-120): what a pull reads —
 	// the files a mirror push put there among them — and the proposals
 	// filed against them.
-	contextDocs      []map[string]any
+	contextDocs []map[string]any
 	// contextListFails makes the list of a project's documents answer 500,
 	// so a script can see what a push or a pull does when it cannot be read.
 	contextListFails bool

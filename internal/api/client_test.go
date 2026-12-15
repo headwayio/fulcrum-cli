@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func corpusPath(parts ...string) string {
@@ -328,6 +330,109 @@ func TestTransportErrorIsNotContractError(t *testing.T) {
 	}
 	if _, ok := AsError(err); ok {
 		t.Errorf("transport failures must not be *Error: %v", err)
+	}
+}
+
+// A server that accepts the connection and then says nothing must not hold a
+// CI job until the job's own limit.
+func TestARequestThatGetsNoAnswerTimesOut(t *testing.T) {
+	release := make(chan struct{})
+	client, server := newTestClient(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	}))
+	defer server.Close()
+	defer close(release)
+	client.Timeout = 50 * time.Millisecond
+
+	started := time.Now()
+	_, err := client.MirrorContextDocuments(context.Background(), 1, "acme/web", "abc1234",
+		[]MirrorDocument{{Path: "CLAUDE.md", Content: "# Rules\n"}})
+	if err == nil {
+		t.Fatal("want a timeout")
+	}
+	if waited := time.Since(started); waited > 5*time.Second {
+		t.Errorf("gave up after %s, want about 50ms", waited)
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("a timeout should read as a deadline: %v", err)
+	}
+	if _, ok := AsError(err); ok {
+		t.Errorf("a timeout is a transport failure, not *Error: %v", err)
+	}
+	if !strings.Contains(err.Error(), "no answer within 50ms") || !strings.Contains(err.Error(), "/context_documents/mirror") {
+		t.Errorf("the error should name the request and the wait: %v", err)
+	}
+}
+
+// The body is read inside the bound: headers arriving on time do not let a
+// stalled body through.
+func TestABodyThatStallsTimesOutToo(t *testing.T) {
+	release := make(chan struct{})
+	client, server := newTestClient(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"documents": [`))
+		w.(http.Flusher).Flush()
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	}))
+	defer server.Close()
+	defer close(release)
+	client.Timeout = 50 * time.Millisecond
+
+	if _, err := client.ContextDocuments(context.Background(), 1); err == nil ||
+		!strings.Contains(err.Error(), "no answer within 50ms") {
+		t.Errorf("err = %v, want this client's timeout", err)
+	}
+}
+
+func TestACallersOwnDeadlineIsLeftAlone(t *testing.T) {
+	release := make(chan struct{})
+	client, server := newTestClient(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	}))
+	defer server.Close()
+	defer close(release)
+	client.Timeout = time.Hour
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	_, err := client.Projects(ctx)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("err = %v, want the caller's deadline", err)
+	}
+	if strings.Contains(err.Error(), "no answer within") {
+		t.Errorf("the caller's deadline was reported as this client's: %v", err)
+	}
+}
+
+func TestAnAnswerTooLargeToBeRealIsNotRead(t *testing.T) {
+	previous := maxResponseBytes
+	maxResponseBytes = 1024
+	defer func() { maxResponseBytes = previous }()
+
+	client, server := newTestClient(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"documents": [{"content": "` + strings.Repeat("a", 4096) + `"}]}`))
+	}))
+	defer server.Close()
+
+	_, err := client.ContextDocuments(context.Background(), 1)
+	if err == nil || !strings.Contains(err.Error(), "answered with more than") {
+		t.Fatalf("err = %v, want the read limit", err)
+	}
+	if _, ok := AsError(err); ok {
+		t.Errorf("the read limit is not a contract error: %v", err)
+	}
+
+	maxResponseBytes = 8192
+	if documents, err := client.ContextDocuments(context.Background(), 1); err != nil || len(documents) != 1 {
+		t.Errorf("an answer under the limit should decode: %v (%d documents)", err, len(documents))
 	}
 }
 

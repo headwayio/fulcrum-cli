@@ -141,10 +141,13 @@ func (a *App) runDocsPush(dir, configPath, projectRef, repository, commit string
 		return err
 	}
 
-	// The server replaces the project's WHOLE repo-mirrored set, whichever
-	// repository each document came from, and there is no unarchive. So read
-	// what is there first, and say what this push would do to it while a
-	// person (or a CI log) can still see it.
+	// The mirrored set is the project's, not the repository's, and there is
+	// no unarchive. A current server refuses a push from a repository other
+	// than the one already mirrored; an older one replaces the set whoever
+	// pushed. Either way, read what is there first: say what this push would
+	// archive while a person (or a CI log) can still see it, and stop on
+	// another repository's documents here, with their names, rather than
+	// leave it to the server.
 	existing, err := client.ContextDocuments(background(), project.ID)
 	if err != nil {
 		return wrapAPIError(err)
@@ -177,7 +180,7 @@ func (a *App) runDocsPush(dir, configPath, projectRef, repository, commit string
 	for _, file := range files {
 		documents = append(documents, api.MirrorDocument{Path: file.Path, Title: file.Title, Content: file.Content})
 	}
-	receipt, err := client.MirrorContextDocuments(background(), project.ID, repository, commit, documents)
+	receipt, err := client.MirrorContextDocuments(background(), project.ID, repository, commit, documents, replaceOthers)
 	if err != nil {
 		return wrapAPIError(err)
 	}
@@ -189,9 +192,10 @@ func (a *App) runDocsPush(dir, configPath, projectRef, repository, commit string
 // mirrorEffects reads what a push would do to the documents a project already
 // mirrors. leftOut are this repository's own documents the push no longer
 // names: archiving them is the push doing what it says. others came from a
-// different repository (or none was recorded); the server does not tell
-// repositories apart, so every one of them would be archived, or overwritten
-// where the paths coincide.
+// different repository (or none was recorded); a project holds one mirrored
+// set, so every one of them would be archived, or overwritten where the paths
+// coincide. Repository names are compared as GitHub and the server compare
+// them, without regard to case.
 func mirrorEffects(existing []api.ContextDocument, files []contextdocs.File, repository string) (leftOut, others []api.ContextDocument) {
 	pushed := map[string]bool{}
 	for _, file := range files {
@@ -202,7 +206,7 @@ func mirrorEffects(existing []api.ContextDocument, files []contextdocs.File, rep
 			continue
 		}
 		switch {
-		case stringOr(document.Repository, "") != repository:
+		case !strings.EqualFold(stringOr(document.Repository, ""), repository):
 			others = append(others, document)
 		case !pushed[stringOr(document.Path, "")]:
 			leftOut = append(leftOut, document)

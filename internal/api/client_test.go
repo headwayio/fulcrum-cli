@@ -349,7 +349,7 @@ func TestARequestThatGetsNoAnswerTimesOut(t *testing.T) {
 
 	started := time.Now()
 	_, err := client.MirrorContextDocuments(context.Background(), 1, "acme/web", "abc1234",
-		[]MirrorDocument{{Path: "CLAUDE.md", Content: "# Rules\n"}})
+		[]MirrorDocument{{Path: "CLAUDE.md", Content: "# Rules\n"}}, false)
 	if err == nil {
 		t.Fatal("want a timeout")
 	}
@@ -364,6 +364,38 @@ func TestARequestThatGetsNoAnswerTimesOut(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "no answer within 50ms") || !strings.Contains(err.Error(), "/context_documents/mirror") {
 		t.Errorf("the error should name the request and the wait: %v", err)
+	}
+}
+
+// Replacing another repository's documents is said on the wire only when it
+// was asked for: the server refuses such a push without it.
+func TestMirrorSaysToReplaceOtherRepositoriesOnlyWhenAsked(t *testing.T) {
+	var bodies []map[string]any
+	client, server := newTestClient(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Error(err)
+		}
+		bodies = append(bodies, body)
+		w.WriteHeader(http.StatusCreated)
+		w.Write([]byte(`{"project_id": 1, "created": 1, "updated": 0, "unchanged": 0, "archived": 0}`))
+	}))
+	defer server.Close()
+
+	documents := []MirrorDocument{{Path: "CLAUDE.md", Content: "# Rules\n"}}
+	for _, replace := range []bool{false, true} {
+		if _, err := client.MirrorContextDocuments(context.Background(), 1, "acme/web", "", documents, replace); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, sent := bodies[0]["replace_other_repositories"]; sent {
+		t.Errorf("an ordinary push said to replace other repositories: %v", bodies[0])
+	}
+	if bodies[1]["replace_other_repositories"] != true {
+		t.Errorf("--replace-other-repositories did not reach the server: %v", bodies[1])
+	}
+	if _, sent := bodies[0]["commit"]; sent {
+		t.Errorf("an empty commit was sent: %v", bodies[0])
 	}
 }
 

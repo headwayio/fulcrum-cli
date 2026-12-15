@@ -43,8 +43,9 @@ func repoDocument(repository, commit, path, title, content string) map[string]an
 //
 // Mirrored files are kept among the documents, as the server keeps them, so
 // a push can be asked what it is about to replace. Like the server, the
-// mirror replaces EVERY repo-sourced document, whichever repository pushed
-// it — the client is what stops one repository archiving another's.
+// mirrored set is the project's: a push from a repository other than the one
+// already mirrored is refused unless it sends replace_other_repositories,
+// and then it replaces EVERY repo-sourced document.
 func (f *fixtureServer) registerContextDocuments(mux *http.ServeMux) {
 	deploys := "# Deploys\n\nPush to main; Render ships it.\n"
 	digest := "## Where things stand\n\nBuilding invoices.\n"
@@ -85,18 +86,31 @@ func (f *fixtureServer) registerContextDocuments(mux *http.ServeMux) {
 		var payload struct {
 			Repository string `json:"repository"`
 			Commit     string `json:"commit"`
+			Replace    bool   `json:"replace_other_repositories"`
 			Documents  []struct {
 				Path, Title, Content string
 			} `json:"documents"`
 		}
 		json.NewDecoder(r.Body).Decode(&payload)
-		if len(payload.Documents) == 0 {
+		refuse := func(reason string) {
 			w.WriteHeader(http.StatusUnprocessableEntity)
-			json.NewEncoder(w).Encode(map[string]any{"error": "a push needs at least one document", "code": "refused"})
+			json.NewEncoder(w).Encode(map[string]any{"error": reason, "code": "refused"})
+		}
+		if len(payload.Documents) == 0 {
+			refuse("a push needs at least one document")
 			return
 		}
 		f.mu.Lock()
 		defer f.mu.Unlock()
+		if !payload.Replace {
+			for _, doc := range f.contextDocs {
+				if doc["source"] == "repo" && !strings.EqualFold(fmt.Sprint(doc["repository"]), payload.Repository) {
+					refuse(fmt.Sprintf("this project already mirrors documents from %v. A push replaces every mirrored "+
+						"document on the project, so one from %s would archive or overwrite them.", doc["repository"], payload.Repository))
+					return
+				}
+			}
+		}
 		counts := map[string]int{}
 		existing := map[string]map[string]any{}
 		var kept []map[string]any

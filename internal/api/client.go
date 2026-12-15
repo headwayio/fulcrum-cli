@@ -484,11 +484,20 @@ func (c *Client) ContextDocuments(ctx context.Context, projectID int64) ([]Conte
 // MirrorContextDocuments replaces the project's repo-sourced documents with
 // these files. The server archives any repo document this push no longer
 // names, so the set sent must be the whole set.
-func (c *Client) MirrorContextDocuments(ctx context.Context, projectID int64, repository, commit string, documents []MirrorDocument) (*MirrorReceipt, error) {
+//
+// The set is the project's, not the repository's. A server that knows the
+// one-repository rule refuses a push from a repository other than the one
+// already mirrored unless replaceOthers is set; an older server ignores the
+// field and replaces the set regardless, which is why the caller checks
+// first.
+func (c *Client) MirrorContextDocuments(ctx context.Context, projectID int64, repository, commit string, documents []MirrorDocument, replaceOthers bool) (*MirrorReceipt, error) {
 	receipt := &MirrorReceipt{}
 	payload := map[string]any{"repository": repository, "documents": documents}
 	if commit != "" {
 		payload["commit"] = commit
+	}
+	if replaceOthers {
+		payload["replace_other_repositories"] = true
 	}
 	if err := c.post(ctx, fmt.Sprintf("/api/agent_context/projects/%d/context_documents/mirror", projectID), payload, receipt); err != nil {
 		return nil, err

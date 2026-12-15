@@ -80,9 +80,12 @@ grep 'AGENTS.md  "Agents"  from acme/web' $WORK/last-stdout.txt
 grep 'Mirrored into project 1: 0 created, 0 updated, 1 unchanged, 1 archived' $WORK/last-stdout.txt
 srv docs-mirrored-from acme/api CLAUDE.md
 
-# The same repository pushing again is not stopped.
+# The same repository pushing again is not stopped, whatever the case of its
+# name: GitHub does not tell acme/api from Acme/API, and neither does this.
 fulcrum docs push --yes --dir $WORK/repo --repository acme/api
 ! grep 'another repository' $WORK/last-stdout.txt
+grep 'Mirrored into project 1: 0 created, 0 updated, 1 unchanged, 0 archived' $WORK/last-stdout.txt
+fulcrum docs push --yes --dir $WORK/repo --repository Acme/API
 grep 'Mirrored into project 1: 0 created, 0 updated, 1 unchanged, 0 archived' $WORK/last-stdout.txt
 
 -- repo/.fulcrum-docs.json --

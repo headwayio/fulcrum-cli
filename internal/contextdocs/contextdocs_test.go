@@ -2,6 +2,7 @@ package contextdocs_test
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -55,6 +56,14 @@ func TestLoadConfigRefusesWhatWouldGoWrong(t *testing.T) {
 		`{"documents": ["/etc/passwd"]}`:                       "relative to the repository root",
 		`{"documents": [{"path": "docs/*.md", "title": "X"}]}`: "a title names one file",
 		`{"documents": ["A.md"], "extra": 1}`:                  "unknown field",
+		// Listing a file by name gets the refusals a glob gets from the walk:
+		// .git/config can hold the CI job's token.
+		`{"documents": [".git/config"]}`:                "inside .git, which is never mirrored",
+		`{"documents": ["sub/.git/config"]}`:            "inside .git, which is never mirrored",
+		`{"documents": [".fulcrum/context/notes.md"]}`:  "inside .fulcrum, which is never mirrored",
+		`{"documents": ["node_modules/pkg/README.md"]}`: "inside node_modules, which is never mirrored",
+		`{"documents": ["docs/**.md"]}`:                 "** must be a whole path segment",
+		`{"documents": ["docs/[a.md"]}`:                 "not a glob this client can read",
 	}
 	for body, want := range cases {
 		file := filepath.Join(t.TempDir(), contextdocs.ConfigFile)
@@ -145,5 +154,245 @@ func TestRepositoryNameFromEitherRemoteForm(t *testing.T) {
 		if got := contextdocs.RepositoryName(remote); got != want {
 			t.Errorf("%s → %q, want %q", remote, got, want)
 		}
+	}
+}
+
+// symlink makes a link or skips the test where the platform will not.
+func symlink(t *testing.T, target, link string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(link), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, link); err != nil {
+		t.Skipf("no symbolic links here: %v", err)
+	}
+}
+
+func paths(files []contextdocs.File) string {
+	var got []string
+	for _, f := range files {
+		got = append(got, f.Path)
+	}
+	return strings.Join(got, " ")
+}
+
+// The blocker: a committed symbolic link listed by its exact path used to be
+// followed wherever it led, so a link to /proc/self/environ published the CI
+// job's environment — token included — as a context document.
+func TestCollectRefusesALinkThatLeavesTheRepository(t *testing.T) {
+	outside := t.TempDir()
+	write(t, outside, "secret.md", "FULCRUM_API_TOKEN=do-not-send\n")
+
+	root := t.TempDir()
+	write(t, root, "CLAUDE.md", "# Rules\n")
+	symlink(t, filepath.Join(outside, "secret.md"), filepath.Join(root, "docs", "setup.md"))
+	symlink(t, outside, filepath.Join(root, "linked"))
+
+	for body, want := range map[string]string{
+		// the file itself is a link out
+		`{"documents": ["docs/setup.md"]}`: "docs/setup.md is a symbolic link out of the repository",
+		// a directory on the way is a link out
+		`{"documents": ["linked/secret.md"]}`: "linked/secret.md is a symbolic link out of the repository",
+		// a good file beside it does not let it through
+		`{"documents": ["CLAUDE.md", "docs/setup.md"]}`: "docs/setup.md is a symbolic link out of the repository",
+	} {
+		files, err := contextdocs.Collect(root, config(t, body))
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: err = %v, want %q", body, err, want)
+		}
+		for _, f := range files {
+			if strings.Contains(f.Content, "do-not-send") {
+				t.Errorf("%s: read the file outside the repository", body)
+			}
+		}
+	}
+}
+
+func TestCollectRefusesALinkIntoVersionControl(t *testing.T) {
+	root := t.TempDir()
+	write(t, root, ".git/config", "[http]\n\textraheader = AUTHORIZATION: basic do-not-send\n")
+	symlink(t, filepath.Join(".git", "config"), filepath.Join(root, "notes.md"))
+	symlink(t, ".git", filepath.Join(root, "meta"))
+
+	for body, want := range map[string]string{
+		`{"documents": ["notes.md"]}`:    "notes.md is a symbolic link into .git, which is never mirrored",
+		`{"documents": ["meta/config"]}`: "meta/config is a symbolic link into .git, which is never mirrored",
+	} {
+		if _, err := contextdocs.Collect(root, config(t, body)); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: err = %v, want %q", body, err, want)
+		}
+	}
+}
+
+// A link that stays inside the repository is an ordinary way to keep one
+// file under two names, and still works when it is listed by name. A glob
+// never takes a link, wherever it leads.
+func TestCollectFollowsALinkInsideTheRepositoryOnlyWhenNamed(t *testing.T) {
+	outside := t.TempDir()
+	write(t, outside, "secret.md", "do-not-send\n")
+
+	root := t.TempDir()
+	write(t, root, "CLAUDE.md", "# Rules\n")
+	write(t, root, "docs/a.md", "a")
+	symlink(t, "CLAUDE.md", filepath.Join(root, "AGENTS.md"))
+	symlink(t, filepath.Join(outside, "secret.md"), filepath.Join(root, "docs", "leak.md"))
+	symlink(t, filepath.Join("..", "CLAUDE.md"), filepath.Join(root, "docs", "rules.md"))
+
+	files, err := contextdocs.Collect(root, config(t, `{"documents": ["AGENTS.md", "docs/*.md", "**/*.md"]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := paths(files); got != "AGENTS.md docs/a.md CLAUDE.md" {
+		t.Fatalf("got %q", got)
+	}
+	if files[0].Content != "# Rules\n" {
+		t.Fatalf("AGENTS.md content = %q", files[0].Content)
+	}
+}
+
+// A wildcard does not match a hidden name, so "config/*" cannot pick up
+// config/.env; a pattern that spells the dot out still reaches it.
+func TestAGlobLeavesHiddenFilesUnlessThePatternNamesThem(t *testing.T) {
+	root := t.TempDir()
+	write(t, root, "config/app.md", "a")
+	write(t, root, "config/.env", "SECRET=do-not-send\n")
+	write(t, root, "config/.private/keys.md", "do-not-send")
+	write(t, root, ".github/pull_request_template.md", "template")
+	write(t, root, ".env", "SECRET=do-not-send\n")
+	write(t, root, "docs/guide.md", "g")
+
+	for body, want := range map[string]string{
+		`{"documents": ["config/*"]}`:                 "config/app.md",
+		`{"documents": ["config/**"]}`:                "config/app.md",
+		`{"documents": ["**"]}`:                       "config/app.md docs/guide.md",
+		`{"documents": ["**/*.md"]}`:                  "config/app.md docs/guide.md",
+		`{"documents": ["*/*.md"]}`:                   "config/app.md docs/guide.md",
+		`{"documents": ["docs/[a-h]*.md"]}`:           "docs/guide.md",
+		`{"documents": [".github/*.md"]}`:             ".github/pull_request_template.md",
+		`{"documents": [".github/**"]}`:               ".github/pull_request_template.md",
+		`{"documents": ["config/.private/*.md"]}`:     "config/.private/keys.md",
+		`{"documents": ["docs/guide.md", ".env"]}`:    "docs/guide.md .env",
+		`{"documents": ["config/.e*", "docs/*.md"]}`:  "config/.env docs/guide.md",
+		`{"documents": ["docs/**/guide.md"]}`:         "docs/guide.md",
+		`{"documents": ["**/guide.md", "**/app.md"]}`: "docs/guide.md config/app.md",
+	} {
+		files, err := contextdocs.Collect(root, config(t, body))
+		if err != nil {
+			t.Errorf("%s: %v", body, err)
+			continue
+		}
+		if got := paths(files); got != want {
+			t.Errorf("%s: got %q, want %q", body, got, want)
+		}
+	}
+
+	for _, body := range []string{`{"documents": ["config/*.env"]}`, `{"documents": ["config/?env"]}`, `{"documents": ["*/keys.md"]}`} {
+		if _, err := contextdocs.Collect(root, config(t, body)); err == nil || !strings.Contains(err.Error(), "matches no files") {
+			t.Errorf("%s: err = %v, want no match", body, err)
+		}
+	}
+}
+
+func git(t *testing.T, root string, args ...string) {
+	t.Helper()
+	cmd := exec.Command("git", append([]string{"-C", root}, args...)...)
+	// The developer's own git configuration has no say in what this test sees.
+	cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_CONFIG_SYSTEM="+os.DevNull)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git %s: %v\n%s", strings.Join(args, " "), err, out)
+	}
+}
+
+// In a git repository a glob matches what git tracks: an ignored .env, a
+// build artifact or a scratch file sitting in the checkout is not sent, even
+// by a `--yes` push nobody reads the list of.
+func TestAGlobMatchesOnlyWhatGitTracks(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("no git here")
+	}
+	root := t.TempDir()
+	git(t, root, "init", "-q")
+	write(t, root, ".gitignore", "build/\n*.local.md\n")
+	write(t, root, "docs/a.md", "a")
+	write(t, root, "docs/deleted.md", "tracked, then removed from disk")
+	write(t, root, "docs/scratch.md", "untracked")
+	write(t, root, "docs/notes.local.md", "ignored")
+	write(t, root, "build/out.md", "ignored")
+	write(t, root, "vendor/dep/README.md", "tracked, but a dependency")
+	git(t, root, "add", ".gitignore", "docs/a.md", "docs/deleted.md", "vendor/dep/README.md")
+	if err := os.Remove(filepath.Join(root, "docs", "deleted.md")); err != nil {
+		t.Fatal(err)
+	}
+
+	files, err := contextdocs.Collect(root, config(t, `{"documents": ["**/*.md"]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := paths(files); got != "docs/a.md" {
+		t.Fatalf("got %q, want only the tracked file", got)
+	}
+
+	// From a subdirectory, paths are relative to the directory pushed from.
+	files, err = contextdocs.Collect(filepath.Join(root, "docs"), config(t, `{"documents": ["*.md"]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := paths(files); got != "a.md" {
+		t.Fatalf("from docs/: got %q", got)
+	}
+
+	// A file named exactly is the author's own choice, tracked or not.
+	files, err = contextdocs.Collect(root, config(t, `{"documents": ["docs/scratch.md"]}`))
+	if err != nil || paths(files) != "docs/scratch.md" {
+		t.Fatalf("exact path: %v %q", err, paths(files))
+	}
+
+	if _, err := contextdocs.Collect(root, config(t, `{"documents": ["build/*.md"]}`)); err == nil ||
+		!strings.Contains(err.Error(), "matches no files") {
+		t.Fatalf("an ignored directory: err = %v", err)
+	}
+}
+
+func TestSafeSlugTakesWhatTheServerMakesAndNothingThatLeavesTheDirectory(t *testing.T) {
+	for _, slug := range []string{"deploys", "project-digest", "snake_case-rules", "deploy_notes", "_drafts", "2026-plan"} {
+		if !contextdocs.SafeSlug(slug) {
+			t.Errorf("%q should be a usable slug", slug)
+		}
+	}
+	for _, slug := range []string{"", "..", "../x", "a/b", `a\b`, ".hidden", "-flag", "Caps", "a.b", "a b"} {
+		if contextdocs.SafeSlug(slug) {
+			t.Errorf("%q must not become a filename", slug)
+		}
+	}
+}
+
+// A document on disk is whole or absent: the write goes beside the file and
+// is renamed over it, and leaves nothing behind that a pull would read.
+func TestWriteReplacesTheFileWholeAndLeavesNoTemporary(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "deploys.md")
+
+	for _, body := range []string{"first\n", "second, longer than the first\n", "3\n"} {
+		if err := contextdocs.Write(file, []byte(body)); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := os.ReadFile(file)
+		if err != nil || string(raw) != body {
+			t.Fatalf("read back %q, %v; want %q", raw, err, body)
+		}
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "deploys.md" {
+		t.Fatalf("left behind: %v", entries)
+	}
+	if info, _ := os.Stat(file); info.Mode().Perm()&0o600 != 0o600 {
+		t.Fatalf("mode = %v", info.Mode())
+	}
+
+	if err := contextdocs.Write(filepath.Join(dir, "missing", "x.md"), []byte("x")); err == nil {
+		t.Fatal("a write into a directory that does not exist should fail, not create it")
 	}
 }

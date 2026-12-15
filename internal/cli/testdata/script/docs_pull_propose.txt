@@ -3,6 +3,7 @@
 # repository); an edited file is never written over; `docs propose` sends a
 # file's body with the digest it was pulled at, and never writes anything.
 
+srv docs-seed-repo acme/web CLAUDE.md '# Agent rules\n\nRun the suite.'
 fulcrum context --project 'Acme App' --dir $WORK
 grep 'wrote .fulcrum/project-context.md' $WORK/last-stdout.txt
 grep 'wrote .fulcrum/context/deploys.md \(Deploys, revision 2\)' $WORK/last-stdout.txt

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -14,22 +15,44 @@ import (
 
 func digestOf(content string) string { return fmt.Sprintf("%x", sha256.Sum256([]byte(content))) }
 
+var notSlug = regexp.MustCompile(`[^a-z0-9_-]+`)
+
+// repoDocument is a mirrored file as the server lists it: source "repo", the
+// path it came from, and the repository that pushed it.
+func repoDocument(repository, commit, path, title, content string) map[string]any {
+	if title == "" {
+		title = path
+		for _, line := range strings.Split(content, "\n") {
+			if strings.HasPrefix(line, "# ") {
+				title = strings.TrimSpace(strings.TrimPrefix(line, "# "))
+				break
+			}
+		}
+	}
+	return map[string]any{
+		"slug": "repo-" + strings.Trim(notSlug.ReplaceAllString(strings.ToLower(path), "-"), "-"), "title": title,
+		"source": "repo", "path": path, "repository": repository, "commit": commit,
+		"version": 1, "digest": digestOf(content), "updated_at": "2026-11-24T12:00:00Z", "content": content,
+	}
+}
+
 // registerContextDocuments serves the three context-document endpoints the
 // way crows-nest #367 does: a pull lists active documents with content, a
 // mirror push replaces the repo-sourced set, a proposal is filed and never
 // written.
+//
+// Mirrored files are kept among the documents, as the server keeps them, so
+// a push can be asked what it is about to replace. Like the server, the
+// mirror replaces EVERY repo-sourced document, whichever repository pushed
+// it — the client is what stops one repository archiving another's.
 func (f *fixtureServer) registerContextDocuments(mux *http.ServeMux) {
-	f.mirrored = map[string]string{}
 	deploys := "# Deploys\n\nPush to main; Render ships it.\n"
 	digest := "## Where things stand\n\nBuilding invoices.\n"
-	claude := "# Agent rules\n\nRun the suite.\n"
 	f.contextDocs = []map[string]any{
 		{"slug": "deploys", "title": "Deploys", "source": "fulcrum", "path": nil, "repository": nil, "commit": nil,
 			"version": 2, "digest": digestOf(deploys), "updated_at": "2026-11-24T12:00:00Z", "content": deploys},
 		{"slug": "project-digest", "title": "Project digest", "source": "generated", "path": nil, "repository": nil,
 			"commit": nil, "version": 1, "digest": digestOf(digest), "updated_at": "2026-11-24T12:00:00Z", "content": digest},
-		{"slug": "repo-claude-md", "title": "Agent rules", "source": "repo", "path": "CLAUDE.md", "repository": "acme/web",
-			"commit": "abc1234", "version": 1, "digest": digestOf(claude), "updated_at": "2026-11-24T12:00:00Z", "content": claude},
 	}
 
 	known := func(w http.ResponseWriter, r *http.Request) (int64, bool) {
@@ -75,25 +98,33 @@ func (f *fixtureServer) registerContextDocuments(mux *http.ServeMux) {
 		f.mu.Lock()
 		defer f.mu.Unlock()
 		counts := map[string]int{}
-		next := map[string]string{}
-		for _, doc := range payload.Documents {
-			previous, existed := f.mirrored[doc.Path]
+		existing := map[string]map[string]any{}
+		var kept []map[string]any
+		for _, doc := range f.contextDocs {
+			if doc["source"] == "repo" {
+				existing[doc["path"].(string)] = doc
+			} else {
+				kept = append(kept, doc)
+			}
+		}
+		for _, pushed := range payload.Documents {
+			next := repoDocument(payload.Repository, payload.Commit, pushed.Path, pushed.Title, pushed.Content)
+			previous, existed := existing[pushed.Path]
 			switch {
 			case !existed:
 				counts["created"]++
-			case previous == doc.Content:
+			case previous["content"] == pushed.Content:
 				counts["unchanged"]++
+				next["version"] = previous["version"]
 			default:
 				counts["updated"]++
+				next["version"] = previous["version"].(int) + 1
 			}
-			next[doc.Path] = doc.Content
+			delete(existing, pushed.Path)
+			kept = append(kept, next)
 		}
-		for path := range f.mirrored {
-			if _, still := next[path]; !still {
-				counts["archived"]++
-			}
-		}
-		f.mirrored = next
+		counts["archived"] = len(existing)
+		f.contextDocs = kept
 		w.WriteHeader(http.StatusCreated)
 		json.NewEncoder(w).Encode(map[string]any{
 			"project_id": id, "created": counts["created"], "updated": counts["updated"],
@@ -141,13 +172,31 @@ func (f *fixtureServer) registerContextDocuments(mux *http.ServeMux) {
 //
 //	srv docs-edit <slug> <new content>      the document moves on server-side
 //	srv docs-archive <slug>                 the document leaves Fulcrum
+//	srv docs-write <slug> <title> <content> somebody writes a document in Fulcrum
+//	srv docs-seed-repo <repo> <path> <content>  a repository already mirrors this file
 //	srv docs-proposals <n>                  exactly n proposals were filed
 //	srv docs-proposal <n> <key> <value>     proposal n (1-based) sent key=value
 //	srv docs-mirrored [path ...]            the mirrored set is exactly these paths
+//	srv docs-mirrored-from <repo> [path ...]  …and every one came from this repository
 func (f *fixtureServer) contextSrv(ts *testscript.TestScript, args []string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	text := func(words []string) string { return strings.ReplaceAll(strings.Join(words, " "), `\n`, "\n") }
 	switch args[0] {
+	case "docs-write":
+		if len(args) < 4 {
+			ts.Fatalf("usage: srv docs-write <slug> <title> <content>")
+		}
+		content := text(args[3:])
+		f.contextDocs = append(f.contextDocs, map[string]any{
+			"slug": args[1], "title": args[2], "source": "fulcrum", "path": nil, "repository": nil, "commit": nil,
+			"version": 1, "digest": digestOf(content), "updated_at": "2026-11-24T12:00:00Z", "content": content,
+		})
+	case "docs-seed-repo":
+		if len(args) < 4 {
+			ts.Fatalf("usage: srv docs-seed-repo <repository> <path> <content>")
+		}
+		f.contextDocs = append(f.contextDocs, repoDocument(args[1], "abc1234", args[2], "", text(args[3:])))
 	case "docs-edit":
 		for _, doc := range f.contextDocs {
 			if doc["slug"] == args[1] {
@@ -184,13 +233,23 @@ func (f *fixtureServer) contextSrv(ts *testscript.TestScript, args []string) {
 		if got != want {
 			ts.Fatalf("proposal %d %s = %q, want %q", n, args[2], got, want)
 		}
-	case "docs-mirrored":
+	case "docs-mirrored", "docs-mirrored-from":
+		want := append([]string{}, args[1:]...)
+		repository := ""
+		if args[0] == "docs-mirrored-from" {
+			repository, want = args[1], append([]string{}, args[2:]...)
+		}
 		var paths []string
-		for path := range f.mirrored {
-			paths = append(paths, path)
+		for _, doc := range f.contextDocs {
+			if doc["source"] != "repo" {
+				continue
+			}
+			paths = append(paths, doc["path"].(string))
+			if repository != "" && doc["repository"] != repository {
+				ts.Fatalf("%s was mirrored from %v, want %s", doc["path"], doc["repository"], repository)
+			}
 		}
 		sort.Strings(paths)
-		want := append([]string{}, args[1:]...)
 		sort.Strings(want)
 		if strings.Join(paths, " ") != strings.Join(want, " ") {
 			ts.Fatalf("mirrored %v, want %v", paths, want)

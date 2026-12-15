@@ -1,0 +1,81 @@
+# docs push reads the repository's own files and nothing else. CI runs it
+# unattended on whatever was merged, the preview shows only a path, a size and
+# a digest, and it says "nothing else leaves this machine" — so a listed path
+# must not be able to reach a file outside the repository, or inside .git.
+
+[!symlink] skip 'needs symbolic links'
+
+# A committed link out of the repository, listed by its exact path. Followed,
+# it would publish whatever it points at: /proc/self/environ is the CI job's
+# environment, token included.
+symlink $WORK/repo/docs/setup.md -> $WORK/outside/secret.md
+fulcrum -code 2 docs push --yes --dir $WORK/repo --repository acme/web
+grep 'docs/setup.md is a symbolic link out of the repository' $WORK/last-stderr.txt
+! grep 'Mirror ' $WORK/last-stdout.txt
+srv docs-mirrored
+
+# Not on a dry run either: the summary is printed from what was read.
+fulcrum -code 2 docs push --dry-run --dir $WORK/repo --repository acme/web
+grep 'docs/setup.md is a symbolic link out of the repository' $WORK/last-stderr.txt
+
+# A linked directory on the way to the file is the same thing.
+symlink $WORK/repo/shared -> $WORK/outside
+cp $WORK/through-dir.json $WORK/repo/.fulcrum-docs.json
+fulcrum -code 2 docs push --yes --dir $WORK/repo --repository acme/web
+grep 'shared/secret.md is a symbolic link out of the repository' $WORK/last-stderr.txt
+srv docs-mirrored
+
+# .git/config can hold the job's GitHub token. It cannot be listed by name…
+cp $WORK/git-config.json $WORK/repo/.fulcrum-docs.json
+fulcrum -code 2 docs push --yes --dir $WORK/repo --repository acme/web
+grep '".git/config" is inside .git, which is never mirrored' $WORK/last-stderr.txt
+
+# …nor reached through a link.
+symlink $WORK/repo/notes.md -> .git/config
+cp $WORK/git-link.json $WORK/repo/.fulcrum-docs.json
+fulcrum -code 2 docs push --yes --dir $WORK/repo --repository acme/web
+grep 'notes.md is a symbolic link into .git, which is never mirrored' $WORK/last-stderr.txt
+srv docs-mirrored
+
+# A glob takes neither a link nor a hidden file: "docs/**" does not pick up
+# docs/.env, and the link beside it is left where it is.
+cp $WORK/glob.json $WORK/repo/.fulcrum-docs.json
+fulcrum docs push --yes --dir $WORK/repo --repository acme/web
+grep 'Mirror 2 files from acme/web' $WORK/last-stdout.txt
+! grep 'setup.md' $WORK/last-stdout.txt
+! grep '\.env' $WORK/last-stdout.txt
+srv docs-mirrored CLAUDE.md docs/guide.md
+
+# A link that stays inside the repository still works when it is named:
+# AGENTS.md pointing at CLAUDE.md is one file under two names.
+symlink $WORK/repo/AGENTS.md -> CLAUDE.md
+cp $WORK/inside-link.json $WORK/repo/.fulcrum-docs.json
+fulcrum docs push --yes --dir $WORK/repo --repository acme/web
+grep 'Archives 1 document this push no longer names:' $WORK/last-stdout.txt
+srv docs-mirrored AGENTS.md CLAUDE.md
+
+-- repo/.fulcrum-docs.json --
+{"project": "Acme App", "documents": ["CLAUDE.md", "docs/setup.md"]}
+-- repo/CLAUDE.md --
+# Rules
+
+Run the suite.
+-- repo/docs/guide.md --
+# Guide
+-- repo/docs/.env --
+SECRET=do-not-send
+-- repo/.git/config --
+[http]
+	extraheader = AUTHORIZATION: basic do-not-send
+-- outside/secret.md --
+FULCRUM_API_TOKEN=do-not-send
+-- through-dir.json --
+{"project": "Acme App", "documents": ["shared/secret.md"]}
+-- git-config.json --
+{"project": "Acme App", "documents": [".git/config"]}
+-- git-link.json --
+{"project": "Acme App", "documents": ["notes.md"]}
+-- glob.json --
+{"project": "Acme App", "documents": ["CLAUDE.md", "docs/**"]}
+-- inside-link.json --
+{"project": "Acme App", "documents": ["CLAUDE.md", "AGENTS.md"]}

@@ -43,7 +43,11 @@ func Digest(content string) string {
 	return fmt.Sprintf("%x", sha256.Sum256([]byte(content)))
 }
 
-var safeSlug = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*$`)
+// The server builds a slug with Rails' parameterize, which keeps underscores
+// (a document titled "snake_case rules" is snake_case-rules), so they are
+// allowed here too. Still no dot, no separator and nothing empty: the slug
+// becomes a filename.
+var safeSlug = regexp.MustCompile(`^[a-z0-9_][a-z0-9_-]*$`)
 
 // SafeSlug guards the filename a slug becomes.
 func SafeSlug(slug string) bool { return safeSlug.MatchString(slug) }
@@ -92,6 +96,39 @@ func Read(file string) (*Local, error) {
 		return nil, err
 	}
 	return Parse(string(raw)), nil
+}
+
+// Write puts a pulled document on disk whole or not at all: a temporary file
+// in the same directory, then a rename over the destination. A write cut
+// short would otherwise leave a body that no longer matches its frontmatter
+// digest — a file that reads as "edited here", is never repaired by a later
+// pull, and that `docs propose` would send as somebody's edit.
+//
+// The temporary name has no .md suffix, so a pull never mistakes one left by
+// a crash for a document.
+func Write(file string, body []byte) error {
+	tmp, err := os.CreateTemp(filepath.Dir(file), ".fulcrum-write-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName) // no-op after a successful rename
+
+	if _, err := tmp.Write(body); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Chmod(tmpName, 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmpName, file)
 }
 
 // FirstHeading is a markdown file's natural title.

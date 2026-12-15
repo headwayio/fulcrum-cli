@@ -140,7 +140,8 @@ func cmdSrv(ts *testscript.TestScript, neg bool, args []string) {
 		if !srv.editDocument(args[1], args[2], args[3]) {
 			ts.Fatalf("srv edit: %q not found in %s", args[2], args[1])
 		}
-	case "docs-edit", "docs-archive", "docs-proposals", "docs-proposal", "docs-mirrored":
+	case "docs-edit", "docs-archive", "docs-write", "docs-seed-repo", "docs-proposals", "docs-proposal",
+		"docs-mirrored", "docs-mirrored-from":
 		srv.contextSrv(ts, args)
 	default:
 		ts.Fatalf("unknown srv subcommand %q", args[0])

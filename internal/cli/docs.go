@@ -3,10 +3,13 @@ package cli
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/spf13/cobra"
 
@@ -31,7 +34,7 @@ func (a *App) docsCmd() *cobra.Command {
 
 func (a *App) docsPushCmd() *cobra.Command {
 	var project, dir, configPath, repository, commit string
-	var yes, dryRun bool
+	var yes, dryRun, replaceOthers bool
 	cmd := &cobra.Command{
 		Use:   "push",
 		Short: "Mirror the files " + contextdocs.ConfigFile + " lists into the project's Context tab",
@@ -43,8 +46,19 @@ func (a *App) docsPushCmd() *cobra.Command {
 			"  fulcrum docs push --yes\n\n" +
 			"A push REPLACES the project's repo-mirrored set: a file this push no longer\n" +
 			"names is archived in Fulcrum, and a file whose content did not change gets\n" +
-			"no new revision. A listed path that does not exist, a glob that matches\n" +
-			"nothing, or a file over 512 KB stops the push before anything is sent.\n\n" +
+			"no new revision. What will be archived is listed before anything is sent.\n" +
+			"A listed path that does not exist, a glob that matches nothing, or a file\n" +
+			"over 512 KB stops the push before anything is sent.\n\n" +
+			"The set is the project's, not the repository's: documents another\n" +
+			"repository mirrored into the same project would be archived or overwritten\n" +
+			"too, so the push stops and names them. --replace-other-repositories goes\n" +
+			"ahead anyway.\n\n" +
+			"Only the repository's own files are read. A glob matches the files git\n" +
+			"tracks, so an ignored or untracked file in the checkout is not sent, and a\n" +
+			"wildcard never matches a name that begins with a dot unless the pattern\n" +
+			"spells the dot out (\".github/*.md\"). A symbolic link is followed only\n" +
+			"when it is listed by its exact path and leads to a file inside the\n" +
+			"repository. Nothing under .git, .fulcrum, node_modules or vendor is sent.\n\n" +
 			"The config (commit it):\n\n" +
 			"  {\n" +
 			"    \"project\": 44,\n" +
@@ -59,7 +73,7 @@ func (a *App) docsPushCmd() *cobra.Command {
 			"sets them, otherwise from git. The token needs the projects permission.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return a.runDocsPush(dir, configPath, project, repository, commit, yes, dryRun)
+			return a.runDocsPush(dir, configPath, project, repository, commit, yes, dryRun, replaceOthers)
 		},
 	}
 	cmd.Flags().StringVar(&project, "project", "", "project id or unambiguous name")
@@ -68,11 +82,13 @@ func (a *App) docsPushCmd() *cobra.Command {
 	cmd.Flags().StringVar(&repository, "repository", "", "repository name to record (default from CI or git)")
 	cmd.Flags().StringVar(&commit, "commit", "", "commit to record (default from CI or git)")
 	cmd.Flags().BoolVar(&yes, "yes", false, "push without prompting (CI)")
-	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "show what would be sent and stop")
+	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "show what would be sent and stop, without asking the server")
+	cmd.Flags().BoolVar(&replaceOthers, "replace-other-repositories", false,
+		"also archive or overwrite documents another repository mirrored into this project")
 	return cmd
 }
 
-func (a *App) runDocsPush(dir, configPath, projectRef, repository, commit string, yes, dryRun bool) error {
+func (a *App) runDocsPush(dir, configPath, projectRef, repository, commit string, yes, dryRun, replaceOthers bool) error {
 	if configPath == "" {
 		configPath = filepath.Join(dir, contextdocs.ConfigFile)
 	}
@@ -85,7 +101,9 @@ func (a *App) runDocsPush(dir, configPath, projectRef, repository, commit string
 		return exitf(ExitError, "%v", err)
 	}
 
-	detectedRepository, detectedCommit := contextdocs.Origin(dir, a.Getenv)
+	// a.getenv, not the a.Getenv field: only the test harness sets the field,
+	// and the real binary's nil one crashed every `docs push`.
+	detectedRepository, detectedCommit := contextdocs.Origin(dir, a.getenv)
 	if repository == "" {
 		repository = detectedRepository
 	}
@@ -114,7 +132,7 @@ func (a *App) runDocsPush(dir, configPath, projectRef, repository, commit string
 	fmt.Fprintln(a.Stdout, "The contents of these files are everything that would be sent — nothing else leaves this machine.")
 
 	if dryRun {
-		fmt.Fprintln(a.Stdout, "Dry run: nothing pushed.")
+		fmt.Fprintln(a.Stdout, "Dry run: nothing pushed, and Fulcrum was not asked what this would archive.")
 		return nil
 	}
 
@@ -122,6 +140,34 @@ func (a *App) runDocsPush(dir, configPath, projectRef, repository, commit string
 	if err != nil {
 		return err
 	}
+
+	// The server replaces the project's WHOLE repo-mirrored set, whichever
+	// repository each document came from, and there is no unarchive. So read
+	// what is there first, and say what this push would do to it while a
+	// person (or a CI log) can still see it.
+	existing, err := client.ContextDocuments(background(), project.ID)
+	if err != nil {
+		return wrapAPIError(err)
+	}
+	leftOut, others := mirrorEffects(existing, files, repository)
+	if len(others) > 0 && !replaceOthers {
+		fmt.Fprintf(a.Stderr, "Project %d (%s) already mirrors documents from another repository:\n", project.ID, project.Name)
+		printMirrored(a.Stderr, others, true)
+		return exitf(ExitError,
+			"this push from %s would archive or overwrite them — a push replaces every repo-mirrored document on the project.\n"+
+				"       Nothing was sent. If it is the same repository under another name, say so with --repository;\n"+
+				"       to replace them anyway, pass --replace-other-repositories",
+			printable(repository))
+	}
+	if len(others) > 0 {
+		fmt.Fprintf(a.Stdout, "Replaces %s another repository mirrored (--replace-other-repositories):\n", documentCount(len(others)))
+		printMirrored(a.Stdout, others, true)
+	}
+	if len(leftOut) > 0 {
+		fmt.Fprintf(a.Stdout, "Archives %s this push no longer names:\n", documentCount(len(leftOut)))
+		printMirrored(a.Stdout, leftOut, false)
+	}
+
 	if !yes && !a.confirm(fmt.Sprintf("Mirror into project %d (%s)?", project.ID, project.Name)) {
 		fmt.Fprintln(a.Stdout, "Nothing pushed.")
 		return nil
@@ -140,6 +186,79 @@ func (a *App) runDocsPush(dir, configPath, projectRef, repository, commit string
 	return nil
 }
 
+// mirrorEffects reads what a push would do to the documents a project already
+// mirrors. leftOut are this repository's own documents the push no longer
+// names: archiving them is the push doing what it says. others came from a
+// different repository (or none was recorded); the server does not tell
+// repositories apart, so every one of them would be archived, or overwritten
+// where the paths coincide.
+func mirrorEffects(existing []api.ContextDocument, files []contextdocs.File, repository string) (leftOut, others []api.ContextDocument) {
+	pushed := map[string]bool{}
+	for _, file := range files {
+		pushed[file.Path] = true
+	}
+	for _, document := range existing {
+		if document.Source != "repo" {
+			continue
+		}
+		switch {
+		case stringOr(document.Repository, "") != repository:
+			others = append(others, document)
+		case !pushed[stringOr(document.Path, "")]:
+			leftOut = append(leftOut, document)
+		}
+	}
+	byPath := func(documents []api.ContextDocument) {
+		sort.SliceStable(documents, func(i, j int) bool {
+			left, right := documents[i], documents[j]
+			if l, r := stringOr(left.Repository, ""), stringOr(right.Repository, ""); l != r {
+				return l < r
+			}
+			return stringOr(left.Path, "") < stringOr(right.Path, "")
+		})
+	}
+	byPath(leftOut)
+	byPath(others)
+	return leftOut, others
+}
+
+// printMirrored lists mirrored documents by path, with the repository each
+// came from when that is the point of the list.
+func printMirrored(out io.Writer, documents []api.ContextDocument, withRepository bool) {
+	for _, document := range documents {
+		from := ""
+		if withRepository {
+			from = "  from " + printable(stringOr(document.Repository, "an unnamed repository"))
+		}
+		fmt.Fprintf(out, "  %s  %q%s\n", printable(stringOr(document.Path, document.Slug)), document.Title, from)
+	}
+}
+
+func documentCount(n int) string {
+	if n == 1 {
+		return "1 document"
+	}
+	return fmt.Sprintf("%d documents", n)
+}
+
+func stringOr(value *string, fallback string) string {
+	if value == nil || *value == "" {
+		return fallback
+	}
+	return *value
+}
+
+// printable keeps text the server supplied from reaching the terminal raw: a
+// path or repository name with a control character in it is shown quoted.
+func printable(text string) string {
+	for _, r := range text {
+		if !unicode.IsPrint(r) {
+			return strconv.Quote(text)
+		}
+	}
+	return text
+}
+
 func (a *App) docsPullCmd() *cobra.Command {
 	var project, dir string
 	cmd := &cobra.Command{
@@ -149,8 +268,12 @@ func (a *App) docsPullCmd() *cobra.Command {
 			"to " + ContextDir + "/" + contextdocs.Dir + "/<slug>.md for you and your agent to read.\n" +
 			"`fulcrum context` does this too.\n\n" +
 			"A file you edited is never overwritten: propose it with\n" +
-			"`fulcrum docs propose`, or delete it to take the project's version. Documents\n" +
-			"mirrored from a repository are not written — their source is that repository.",
+			"`fulcrum docs propose`, or delete it to take the project's version. A file\n" +
+			"you did not edit is removed once its document is archived in Fulcrum.\n" +
+			"Documents mirrored from a repository are not written — their source is that\n" +
+			"repository.\n\n" +
+			"The documents are the agency's, and the repository may be a client's, so\n" +
+			ContextDir + "/ is added to .gitignore before anything is written.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			client, project, err := a.docsProject(dir, project, "")
@@ -176,6 +299,16 @@ func (a *App) writeContextDocuments(documents []api.ContextDocument, projectID i
 	dir := filepath.Join(into, ContextDir, contextdocs.Dir)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return exitf(ExitError, "create %s: %v", dir, err)
+	}
+
+	// Before the first document lands: these are the agency's documents and
+	// the checkout may be a client's, so they must never be one `git add -A`
+	// from a commit. `fulcrum context` has already done this; `docs pull` in
+	// a checkout where it never ran has not.
+	if ignored, err := ensureGitignore(into); err != nil {
+		fmt.Fprintf(a.Stderr, "could not update .gitignore: %v\n", err)
+	} else if ignored {
+		fmt.Fprintf(a.Stdout, "added %s/ to .gitignore\n", ContextDir)
 	}
 	display := func(slug string) string { return filepath.Join(ContextDir, contextdocs.Dir, slug+".md") }
 
@@ -214,11 +347,11 @@ func (a *App) writeContextDocuments(documents []api.ContextDocument, projectID i
 
 		body := contextdocs.Render(projectID, document.Slug, document.Title, document.Source,
 			document.Version, document.Digest, document.Content)
-		if err := os.WriteFile(file, body, 0o644); err != nil {
+		if err := contextdocs.Write(file, body); err != nil {
 			return exitf(ExitError, "write %s: %v", display(document.Slug), err)
 		}
 		written++
-		fmt.Fprintf(a.Stdout, "wrote %s (%s, revision %d)\n", display(document.Slug), document.Title, document.Version)
+		fmt.Fprintf(a.Stdout, "wrote %s (%s, revision %d)\n", display(document.Slug), printable(document.Title), document.Version)
 	}
 
 	entries, err := os.ReadDir(dir)
@@ -349,9 +482,9 @@ func (a *App) runDocsPropose(file, projectRef, note, title string, yes, dryRun b
 	if err != nil {
 		return wrapAPIError(err)
 	}
-	what := "an edit to " + receipt.Document
+	what := "an edit to " + printable(receipt.Document)
 	if receipt.NewDocument {
-		what = "a new document, " + receipt.Document
+		what = "a new document, " + printable(receipt.Document)
 	}
 	fmt.Fprintf(a.Stdout, "Proposed %s (proposal #%d). A person applies or rejects it on the project's Context tab; nothing changed yet.\n",
 		what, receipt.ID)

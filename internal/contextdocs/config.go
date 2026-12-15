@@ -16,9 +16,9 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strings"
 	"unicode/utf8"
@@ -44,7 +44,8 @@ type Config struct {
 }
 
 // Entry is one path or glob, with an optional title for an exact path.
-// `**` spans directories; `*` and `?` stay within one.
+// `**` as a whole path segment spans directories; `*`, `?` and `[…]` stay
+// within one. See matchGlob for what a wildcard refuses to match.
 type Entry struct {
 	Pattern string
 	Title   string
@@ -123,6 +124,11 @@ func LoadConfig(file string) (*Config, error) {
 	return config, nil
 }
 
+// validPattern refuses a path that could name something outside the
+// repository's own files before anything is read: an absolute path, a `..`,
+// and any directory this package never mirrors. An exact path gets the same
+// refusals a glob gets from the walk, so ".git/config" cannot be listed by
+// name any more than "**" can find it.
 func validPattern(pattern string) error {
 	switch {
 	case pattern == "":
@@ -131,8 +137,16 @@ func validPattern(pattern string) error {
 		return fmt.Errorf("%q must be relative to the repository root", pattern)
 	}
 	for _, part := range strings.Split(pattern, "/") {
-		if part == ".." {
+		switch {
+		case part == "..":
 			return fmt.Errorf("%q leaves the repository", pattern)
+		case skippedDirs[part]:
+			return fmt.Errorf("%q is inside %s, which is never mirrored", pattern, part)
+		case part != "**" && strings.Contains(part, "**"):
+			return fmt.Errorf("%q: ** must be a whole path segment, as in docs/**/*.md", pattern)
+		}
+		if _, err := path.Match(part, ""); err != nil {
+			return fmt.Errorf("%q is not a glob this client can read", pattern)
 		}
 	}
 	return nil
@@ -140,41 +154,54 @@ func validPattern(pattern string) error {
 
 func hasMeta(pattern string) bool { return strings.ContainsAny(pattern, "*?[") }
 
-// skippedDirs are never walked: version control, this client's own state,
-// and dependency trees nobody means to mirror.
+// skippedDirs are never mirrored, by a glob or by name: version control (its
+// config can hold a CI job's token), this client's own state, and dependency
+// trees nobody means to mirror.
 var skippedDirs = map[string]bool{".git": true, ".fulcrum": true, "node_modules": true, "vendor": true}
 
 // Collect resolves the config against a repository root. An exact path that
 // does not exist is an error — a listed file that vanished would otherwise be
 // archived in Fulcrum without anyone deciding that — and so is a glob that
 // matches nothing, or any file the server would refuse.
+//
+// What it reads is the repository's own files and nothing else, because a CI
+// job runs this unattended on whatever was merged:
+//
+//   - a glob matches only files git tracks, so an ignored .env or a build
+//     artifact sitting in the checkout is not sent (outside a git repository
+//     there is nothing to ask, and every file on disk is a candidate);
+//   - a glob never matches through a symbolic link, and never a hidden name
+//     its pattern does not spell out;
+//   - every file, however it was named, is read where its symbolic links
+//     really lead, and that place must be inside the repository and outside
+//     skippedDirs. A committed link to /proc/self/environ would otherwise
+//     publish the job's environment, token included.
 func Collect(root string, config *Config) ([]File, error) {
-	var walked []string
-	walk := func() ([]string, error) {
-		if walked != nil {
-			return walked, nil
+	absolute, err := filepath.Abs(root)
+	if err != nil {
+		return nil, err
+	}
+	realRoot, err := filepath.EvalSymlinks(absolute)
+	if err != nil {
+		return nil, fmt.Errorf("%s is not a directory this client can read: %v", root, err)
+	}
+	inside, err := os.OpenRoot(realRoot)
+	if err != nil {
+		return nil, fmt.Errorf("%s is not a directory this client can read: %v", root, err)
+	}
+	defer inside.Close()
+
+	var listed []string
+	candidates := func() ([]string, error) {
+		if listed != nil {
+			return listed, nil
 		}
-		walked = []string{}
-		err := filepath.WalkDir(root, func(full string, entry fs.DirEntry, err error) error {
-			if err != nil {
-				return err
-			}
-			if entry.IsDir() {
-				if full != root && skippedDirs[entry.Name()] {
-					return filepath.SkipDir
-				}
-				return nil
-			}
-			if entry.Type().IsRegular() {
-				rel, relErr := filepath.Rel(root, full)
-				if relErr != nil {
-					return relErr
-				}
-				walked = append(walked, filepath.ToSlash(rel))
-			}
-			return nil
-		})
-		return walked, err
+		files, err := candidateFiles(realRoot)
+		if err != nil {
+			return nil, err
+		}
+		listed = append([]string{}, files...)
+		return listed, nil
 	}
 
 	titles := map[string]string{}
@@ -182,13 +209,16 @@ func Collect(root string, config *Config) ([]File, error) {
 	for _, entry := range config.Documents {
 		var matches []string
 		if hasMeta(entry.Pattern) {
-			files, err := walk()
+			files, err := candidates()
 			if err != nil {
 				return nil, err
 			}
-			re := globRegexp(entry.Pattern)
 			for _, rel := range files {
-				if re.MatchString(rel) {
+				if !matchGlob(entry.Pattern, rel) {
+					continue
+				}
+				// Lstat, not Stat: a glob takes files, never what a link points at.
+				if info, err := os.Lstat(filepath.Join(realRoot, filepath.FromSlash(rel))); err == nil && info.Mode().IsRegular() {
 					matches = append(matches, rel)
 				}
 			}
@@ -197,10 +227,6 @@ func Collect(root string, config *Config) ([]File, error) {
 			}
 			sort.Strings(matches)
 		} else {
-			info, err := os.Stat(filepath.Join(root, filepath.FromSlash(entry.Pattern)))
-			if err != nil || !info.Mode().IsRegular() {
-				return nil, fmt.Errorf("%s is listed but is not a file in this checkout", entry.Pattern)
-			}
 			matches = []string{entry.Pattern}
 		}
 		for _, rel := range matches {
@@ -220,12 +246,29 @@ func Collect(root string, config *Config) ([]File, error) {
 
 	files := make([]File, 0, len(order))
 	for _, rel := range order {
-		content, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(rel)))
+		within, err := realPath(realRoot, rel)
 		if err != nil {
 			return nil, err
 		}
+		tooLarge := func(size int64) error {
+			return fmt.Errorf("%s is %d KB; Fulcrum takes at most %d KB per document", rel, size/1024, MaxDocumentBytes/1024)
+		}
+		// Through the root handle, which refuses to leave the directory even
+		// if a link is swapped in after the check above. The size is asked
+		// first so a file far over the limit is refused without being read.
+		info, err := inside.Stat(within)
+		if err != nil {
+			return nil, fmt.Errorf("read %s: %v", rel, err)
+		}
+		if info.Size() > MaxDocumentBytes {
+			return nil, tooLarge(info.Size())
+		}
+		content, err := inside.ReadFile(within)
+		if err != nil {
+			return nil, fmt.Errorf("read %s: %v", rel, err)
+		}
 		if len(content) > MaxDocumentBytes {
-			return nil, fmt.Errorf("%s is %d KB; Fulcrum takes at most %d KB per document", rel, len(content)/1024, MaxDocumentBytes/1024)
+			return nil, tooLarge(int64(len(content)))
 		}
 		if !utf8.Valid(content) {
 			return nil, fmt.Errorf("%s is not UTF-8 text", rel)
@@ -235,28 +278,164 @@ func Collect(root string, config *Config) ([]File, error) {
 	return files, nil
 }
 
-// globRegexp translates a slash-separated glob: `**/` matches zero or more
-// directories, `**` anything, `*` and `?` stay inside one path segment.
-func globRegexp(pattern string) *regexp.Regexp {
-	var b strings.Builder
-	b.WriteString("^")
-	for i := 0; i < len(pattern); i++ {
-		c := pattern[i]
-		switch {
-		case strings.HasPrefix(pattern[i:], "**/"):
-			b.WriteString("(?:.*/)?")
-			i += 2
-		case strings.HasPrefix(pattern[i:], "**"):
-			b.WriteString(".*")
-			i++
-		case c == '*':
-			b.WriteString("[^/]*")
-		case c == '?':
-			b.WriteString("[^/]")
-		default:
-			b.WriteString(regexp.QuoteMeta(string(c)))
+// realPath follows every symbolic link in a listed path and returns where the
+// file really is, relative to the repository root. A link may point at
+// another file in the repository (AGENTS.md → CLAUDE.md is common); one that
+// leads out of it, or into a directory that is never mirrored, is refused by
+// name so the person who listed it learns why.
+func realPath(realRoot, rel string) (string, error) {
+	notAFile := fmt.Errorf("%s is listed but is not a file in this checkout", rel)
+
+	resolved, err := filepath.EvalSymlinks(filepath.Join(realRoot, filepath.FromSlash(rel)))
+	if err != nil {
+		return "", notAFile
+	}
+	within, err := filepath.Rel(realRoot, resolved)
+	if err != nil || within == ".." || strings.HasPrefix(within, ".."+string(filepath.Separator)) || filepath.IsAbs(within) {
+		return "", fmt.Errorf("%s is a symbolic link out of the repository; only files inside it are mirrored", rel)
+	}
+	for _, part := range strings.Split(filepath.ToSlash(within), "/") {
+		if skippedDirs[part] {
+			return "", fmt.Errorf("%s is a symbolic link into %s, which is never mirrored", rel, part)
 		}
 	}
-	b.WriteString("$")
-	return regexp.MustCompile(b.String())
+	if info, err := os.Lstat(resolved); err != nil || !info.Mode().IsRegular() {
+		return "", notAFile
+	}
+	return within, nil
+}
+
+// candidateFiles lists what a glob may match, slash-separated and relative to
+// the root: the files git tracks when the root is in a git repository, else
+// every regular file on disk. Either way nothing under skippedDirs.
+func candidateFiles(root string) ([]string, error) {
+	files, tracked, err := trackedFiles(root)
+	if err != nil {
+		return nil, err
+	}
+	if !tracked {
+		if files, err = filesOnDisk(root); err != nil {
+			return nil, err
+		}
+	}
+	kept := files[:0]
+	for _, rel := range files {
+		if !underSkippedDir(rel) {
+			kept = append(kept, rel)
+		}
+	}
+	return kept, nil
+}
+
+func underSkippedDir(rel string) bool {
+	for _, part := range strings.Split(rel, "/") {
+		if skippedDirs[part] {
+			return true
+		}
+	}
+	return false
+}
+
+// trackedFiles asks git for the files it tracks under root. tracked is false
+// when root is not in a git repository or there is no git to ask. Any other
+// failure is an error rather than a reason to fall back to the disk: a
+// repository git refuses to read (an ownership check, a broken index) must
+// not quietly widen a glob to every file lying in the checkout.
+func trackedFiles(root string) (files []string, tracked bool, err error) {
+	cmd := exec.Command("git", "-C", root, "ls-files", "-z")
+	cmd.Env = append(os.Environ(), "LC_ALL=C")
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		message := strings.TrimSpace(stderr.String())
+		if errors.Is(err, exec.ErrNotFound) || strings.Contains(message, "not a git repository") {
+			return nil, false, nil
+		}
+		if first, _, _ := strings.Cut(message, "\n"); first != "" {
+			message = first
+		} else {
+			message = err.Error()
+		}
+		return nil, false, fmt.Errorf("could not list the files git tracks: %s", message)
+	}
+	for _, name := range strings.Split(string(out), "\x00") {
+		if name != "" {
+			files = append(files, name)
+		}
+	}
+	return files, true, nil
+}
+
+// filesOnDisk walks the root for regular files. WalkDir does not follow a
+// symbolic link to a directory, and a link to a file is not a regular file.
+func filesOnDisk(root string) ([]string, error) {
+	var files []string
+	err := filepath.WalkDir(root, func(full string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if entry.IsDir() {
+			if full != root && skippedDirs[entry.Name()] {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if entry.Type().IsRegular() {
+			rel, relErr := filepath.Rel(root, full)
+			if relErr != nil {
+				return relErr
+			}
+			files = append(files, filepath.ToSlash(rel))
+		}
+		return nil
+	})
+	return files, err
+}
+
+// matchGlob reports whether a slash-separated path matches a pattern. `**` as
+// a whole segment spans zero or more directories; `*`, `?` and `[…]` stay
+// within one segment.
+//
+// As in a shell, a wildcard never matches a name that begins with a dot. A
+// hidden file or directory is mirrored only when the pattern spells its dot
+// out (".github/*.md"), so "config/*" cannot pick up config/.env.
+func matchGlob(pattern, name string) bool {
+	return matchSegments(strings.Split(pattern, "/"), strings.Split(name, "/"))
+}
+
+func matchSegments(pattern, name []string) bool {
+	if len(pattern) == 0 {
+		return len(name) == 0
+	}
+	if pattern[0] == "**" {
+		if len(pattern) == 1 {
+			// A trailing ** is everything below, hidden names excepted.
+			for _, segment := range name {
+				if strings.HasPrefix(segment, ".") {
+					return false
+				}
+			}
+			return len(name) > 0
+		}
+		for skipped := 0; skipped <= len(name); skipped++ {
+			if matchSegments(pattern[1:], name[skipped:]) {
+				return true
+			}
+			if skipped < len(name) && strings.HasPrefix(name[skipped], ".") {
+				return false
+			}
+		}
+		return false
+	}
+	if len(name) == 0 {
+		return false
+	}
+	if strings.HasPrefix(name[0], ".") && !strings.HasPrefix(pattern[0], ".") {
+		return false
+	}
+	if matched, err := path.Match(pattern[0], name[0]); err != nil || !matched {
+		return false
+	}
+	return matchSegments(pattern[1:], name[1:])
 }

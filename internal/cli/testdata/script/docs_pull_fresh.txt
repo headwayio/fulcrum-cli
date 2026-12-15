@@ -1,0 +1,36 @@
+# `fulcrum docs pull` in a checkout where `fulcrum context` never ran. The
+# documents are the agency's and the repository may be a client's, so
+# .fulcrum/ goes into .gitignore before the first one is written: otherwise
+# they are one `git add -A` from a commit.
+
+srv docs-write snake_case-rules 'snake_case rules' Name tables in snake_case.
+srv docs-write _drafts 'Drafts' Not ready.
+srv docs-write ../escape 'Escape' This must not leave the directory.
+
+fulcrum docs pull --project 1 --dir $WORK/checkout
+grep 'added .fulcrum/ to .gitignore' $WORK/last-stdout.txt
+grep '^node_modules/$' $WORK/checkout/.gitignore
+grep '^\.fulcrum/$' $WORK/checkout/.gitignore
+grep 'wrote .fulcrum/context/deploys.md' $WORK/last-stdout.txt
+
+# A title with an underscore keeps it in the slug (Rails' parameterize does),
+# and that document is pulled like any other.
+grep 'wrote .fulcrum/context/snake_case-rules.md \(snake_case rules, revision 1\)' $WORK/last-stdout.txt
+grep 'Name tables in snake_case.' $WORK/checkout/.fulcrum/context/snake_case-rules.md
+exists $WORK/checkout/.fulcrum/context/_drafts.md
+
+# A slug that would leave the directory is still refused.
+grep 'skipped a document with an unexpected slug "../escape"' $WORK/last-stderr.txt
+! exists $WORK/checkout/.fulcrum/escape.md
+
+# Each file was written whole and renamed into place: nothing else is left.
+exec sh -c 'test "$(ls -A "$WORK/checkout/.fulcrum/context" | wc -l)" -eq 4'
+
+# A second pull has nothing to add, to the directory or to .gitignore.
+fulcrum docs pull --project 1 --dir $WORK/checkout
+! grep 'gitignore' $WORK/last-stdout.txt
+grep 'is up to date \(4 documents\)' $WORK/last-stdout.txt
+exec sh -c 'test "$(grep -c fulcrum "$WORK/checkout/.gitignore")" -eq 1'
+
+-- checkout/.gitignore --
+node_modules/

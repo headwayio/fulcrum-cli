@@ -141,7 +141,7 @@ func cmdSrv(ts *testscript.TestScript, neg bool, args []string) {
 			ts.Fatalf("srv edit: %q not found in %s", args[2], args[1])
 		}
 	case "docs-edit", "docs-archive", "docs-write", "docs-seed-repo", "docs-proposals", "docs-proposal",
-		"docs-mirrored", "docs-mirrored-from":
+		"docs-mirrored", "docs-mirrored-from", "docs-list-fails":
 		srv.contextSrv(ts, args)
 	default:
 		ts.Fatalf("unknown srv subcommand %q", args[0])

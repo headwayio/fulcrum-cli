@@ -127,7 +127,8 @@ Only the repository's own files are read:
 
 - A glob matches the files git tracks, so an ignored or untracked file in the
   checkout is not sent. `**` as a whole path segment spans directories; `*`,
-  `?` and `[…]` stay within one.
+  `?` and `[…]` stay within one. In a git repository a glob needs `git` on
+  `PATH`: without it the push stops. Files listed by name need no git.
 - A wildcard never matches a name that begins with a dot, so `config/*` does
   not pick up `config/.env`. Spell the dot out to mirror a hidden file:
   `.github/*.md`.
@@ -135,15 +136,16 @@ Only the repository's own files are read:
   leads to a file inside the repository (`AGENTS.md` pointing at `CLAUDE.md`
   works). One that leaves the repository stops the push.
 - Nothing under `.git`, `.fulcrum`, `node_modules` or `vendor` is sent, by a
-  glob or by name.
+  glob or by name, however the directory's name is capitalised (`.GIT` is
+  `.git` on a Mac's file system).
 
 **Read them locally.** `fulcrum context` (or `fulcrum docs pull`) writes the
 documents written in Fulcrum, and the generated project digest, to
 `.fulcrum/context/<slug>.md`. Mirrored documents are skipped, because their
 source is the repository. A file you edited is never written over; one you
 did not edit is removed once its document is archived in Fulcrum. Both
-commands add `.fulcrum/` to `.gitignore` first: the documents are yours, and
-the repository may be your client's.
+commands add `.fulcrum/` to `.gitignore` first, and write no document when
+they cannot: the documents are yours, and the repository may be your client's.
 
 **Propose an edit** with `fulcrum docs propose .fulcrum/context/<slug>.md
 --note "why"`. It sends the body with the digest it was pulled at, so the

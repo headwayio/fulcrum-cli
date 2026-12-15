@@ -32,5 +32,14 @@ fulcrum docs pull --project 1 --dir $WORK/checkout
 grep 'is up to date \(4 documents\)' $WORK/last-stdout.txt
 exec sh -c 'test "$(grep -c fulcrum "$WORK/checkout/.gitignore")" -eq 1'
 
+# When the entry cannot be added, no document is written: a warning above
+# files that are one `git add -A` from a commit is not the promise the help
+# makes. Here .gitignore is a directory, which nothing can append to.
+mkdir $WORK/blocked/.gitignore
+fulcrum -code 2 docs pull --project 1 --dir $WORK/blocked
+grep 'could not add .fulcrum/ to .gitignore, so no document was written' $WORK/last-stderr.txt
+! exists $WORK/blocked/.fulcrum/context/deploys.md
+! grep 'wrote ' $WORK/last-stdout.txt
+
 -- checkout/.gitignore --
 node_modules/

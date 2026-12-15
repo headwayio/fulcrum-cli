@@ -37,6 +37,24 @@ fulcrum -code 2 docs push --yes --dir $WORK/repo --repository acme/web
 grep 'notes.md is a symbolic link into .git, which is never mirrored' $WORK/last-stderr.txt
 srv docs-mirrored
 
+# Nor under another spelling. On the file system a Mac uses by default,
+# .GIT/config IS .git/config, and a comparison that told the two apart read
+# it, by name and through a link whose preview line showed only gitcase.md.
+cp $WORK/git-upper.json $WORK/repo/.fulcrum-docs.json
+fulcrum -code 2 docs push --yes --dir $WORK/repo --repository acme/web
+grep '".GIT/config" is inside .git, which is never mirrored' $WORK/last-stderr.txt
+fulcrum -code 2 docs push --dry-run --dir $WORK/repo --repository acme/web
+grep '".GIT/config" is inside .git, which is never mirrored' $WORK/last-stderr.txt
+
+symlink $WORK/repo/gitcase.md -> .GIT/config
+cp $WORK/git-upper-link.json $WORK/repo/.fulcrum-docs.json
+fulcrum -code 2 docs push --yes --dir $WORK/repo --repository acme/web
+grep 'gitcase.md is a symbolic link into .git, which is never mirrored' $WORK/last-stderr.txt
+! grep 'Mirror ' $WORK/last-stdout.txt
+fulcrum -code 2 docs push --dry-run --dir $WORK/repo --repository acme/web
+grep 'gitcase.md is a symbolic link into .git, which is never mirrored' $WORK/last-stderr.txt
+srv docs-mirrored
+
 # A glob takes neither a link nor a hidden file: "docs/**" does not pick up
 # docs/.env, and the link beside it is left where it is.
 cp $WORK/glob.json $WORK/repo/.fulcrum-docs.json
@@ -67,6 +85,9 @@ SECRET=do-not-send
 -- repo/.git/config --
 [http]
 	extraheader = AUTHORIZATION: basic do-not-send
+-- repo/.GIT/config --
+[http]
+	extraheader = AUTHORIZATION: basic do-not-send
 -- outside/secret.md --
 FULCRUM_API_TOKEN=do-not-send
 -- through-dir.json --
@@ -75,6 +96,10 @@ FULCRUM_API_TOKEN=do-not-send
 {"project": "Acme App", "documents": [".git/config"]}
 -- git-link.json --
 {"project": "Acme App", "documents": ["notes.md"]}
+-- git-upper.json --
+{"project": "Acme App", "documents": [".GIT/config"]}
+-- git-upper-link.json --
+{"project": "Acme App", "documents": ["CLAUDE.md", "gitcase.md"]}
 -- glob.json --
 {"project": "Acme App", "documents": ["CLAUDE.md", "docs/**"]}
 -- inside-link.json --

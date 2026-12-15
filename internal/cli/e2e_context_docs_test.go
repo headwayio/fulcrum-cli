@@ -73,6 +73,11 @@ func (f *fixtureServer) registerContextDocuments(mux *http.ServeMux) {
 		}
 		f.mu.Lock()
 		defer f.mu.Unlock()
+		if f.contextListFails {
+			w.WriteHeader(http.StatusInternalServerError)
+			json.NewEncoder(w).Encode(map[string]any{"error": "something went wrong", "code": "server_error"})
+			return
+		}
 		json.NewEncoder(w).Encode(map[string]any{
 			"project": map[string]any{"id": id, "name": "Acme App"}, "documents": f.contextDocs,
 		})
@@ -192,6 +197,7 @@ func (f *fixtureServer) registerContextDocuments(mux *http.ServeMux) {
 //	srv docs-proposal <n> <key> <value>     proposal n (1-based) sent key=value
 //	srv docs-mirrored [path ...]            the mirrored set is exactly these paths
 //	srv docs-mirrored-from <repo> [path ...]  …and every one came from this repository
+//	srv docs-list-fails on|off              the list of documents answers 500
 func (f *fixtureServer) contextSrv(ts *testscript.TestScript, args []string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -230,6 +236,11 @@ func (f *fixtureServer) contextSrv(ts *testscript.TestScript, args []string) {
 			}
 		}
 		f.contextDocs = kept
+	case "docs-list-fails":
+		if len(args) != 2 || (args[1] != "on" && args[1] != "off") {
+			ts.Fatalf("usage: srv docs-list-fails on|off")
+		}
+		f.contextListFails = args[1] == "on"
 	case "docs-proposals":
 		want, err := strconv.Atoi(args[1])
 		ts.Check(err)

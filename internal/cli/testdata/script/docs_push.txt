@@ -88,6 +88,16 @@ grep 'Mirrored into project 1: 0 created, 0 updated, 1 unchanged, 0 archived' $W
 fulcrum docs push --yes --dir $WORK/repo --repository Acme/API
 grep 'Mirrored into project 1: 0 created, 0 updated, 1 unchanged, 0 archived' $WORK/last-stdout.txt
 
+# A push that cannot read what the project already mirrors stops there: it
+# would not know what it is about to archive, or whose.
+srv docs-list-fails on
+cp $WORK/smaller.json $WORK/repo/.fulcrum-docs.json
+fulcrum -code 2 docs push --yes --dir $WORK/repo --repository acme/api
+! grep 'Mirrored into' $WORK/last-stdout.txt
+grep '500' $WORK/last-stderr.txt
+srv docs-list-fails off
+srv docs-mirrored CLAUDE.md
+
 -- repo/.fulcrum-docs.json --
 {
   "project": "Acme App",

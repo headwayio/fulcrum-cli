@@ -224,6 +224,144 @@ func TestCollectRefusesALinkIntoVersionControl(t *testing.T) {
 	}
 }
 
+// On the file system a Mac uses by default, .GIT/config is .git/config. A
+// case-sensitive lookup let it through there, by name and through a link,
+// with the built binary. The names are compared without regard to case on
+// every file system, so this test says the same thing on Linux, where .GIT
+// is a directory of its own.
+func TestTheNeverMirroredDirectoriesAreRefusedHoweverTheyAreSpelled(t *testing.T) {
+	for _, listed := range []string{".GIT/config", ".Git/config", "sub/.GIT/config", ".FULCRUM/context/a.md", "Node_Modules/dep/README.md", "docs/VENDOR/a.md"} {
+		file := filepath.Join(t.TempDir(), contextdocs.ConfigFile)
+		write(t, filepath.Dir(file), contextdocs.ConfigFile, `{"documents": ["`+listed+`"]}`)
+		if _, err := contextdocs.LoadConfig(file); err == nil || !strings.Contains(err.Error(), "which is never mirrored") {
+			t.Errorf("%s listed by name: err = %v, want a refusal", listed, err)
+		}
+	}
+
+	root := t.TempDir()
+	write(t, root, ".GIT/config", "[http]\n\textraheader = AUTHORIZATION: basic do-not-send\n")
+	write(t, root, "docs/a.md", "a")
+	symlink(t, filepath.Join(".GIT", "config"), filepath.Join(root, "gitcase.md"))
+	symlink(t, ".GIT", filepath.Join(root, "meta"))
+
+	for body, want := range map[string]string{
+		`{"documents": ["gitcase.md"]}`:              "gitcase.md is a symbolic link into .git, which is never mirrored",
+		`{"documents": ["meta/config"]}`:             "meta/config is a symbolic link into .git, which is never mirrored",
+		`{"documents": ["docs/a.md", "gitcase.md"]}`: "gitcase.md is a symbolic link into .git, which is never mirrored",
+	} {
+		files, err := contextdocs.Collect(root, config(t, body))
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: err = %v, want %q", body, err, want)
+		}
+		for _, f := range files {
+			if strings.Contains(f.Content, "do-not-send") {
+				t.Errorf("%s: read the file in .GIT", body)
+			}
+		}
+	}
+}
+
+// A glob leaves them out however they are spelled too, from the disk walk
+// and from what git tracks.
+func TestAGlobSkipsTheNeverMirroredDirectoriesHoweverTheyAreSpelled(t *testing.T) {
+	root := t.TempDir()
+	write(t, root, "docs/a.md", "a")
+	write(t, root, "Vendor/dep/README.md", "a dependency")
+	write(t, root, "web/Node_Modules/dep/README.md", "a dependency")
+
+	files, err := contextdocs.Collect(root, config(t, `{"documents": ["**/*.md"]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := paths(files); got != "docs/a.md" {
+		t.Fatalf("disk walk: got %q, want docs/a.md only", got)
+	}
+
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("no git here")
+	}
+	git(t, root, "init", "-q")
+	git(t, root, "add", ".")
+	files, err = contextdocs.Collect(root, config(t, `{"documents": ["**/*.md"]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := paths(files); got != "docs/a.md" {
+		t.Fatalf("tracked files: got %q, want docs/a.md only", got)
+	}
+}
+
+// The walk does not go into one at all: a dependency tree can be very large,
+// and here it cannot even be read.
+func TestTheDiskWalkDoesNotEnterANeverMirroredDirectory(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("root can read every directory")
+	}
+	root := t.TempDir()
+	write(t, root, "docs/a.md", "a")
+	write(t, root, "Node_Modules/dep/README.md", "a dependency")
+	locked := filepath.Join(root, "Node_Modules")
+	if err := os.Chmod(locked, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(locked, 0o755) })
+
+	files, err := contextdocs.Collect(root, config(t, `{"documents": ["**/*.md"]}`))
+	if err != nil || paths(files) != "docs/a.md" {
+		t.Fatalf("got %v %q, want docs/a.md and no attempt to read Node_Modules", err, paths(files))
+	}
+}
+
+// A slim CI image can hold a checkout and no git. A glob there used to fall
+// back to every file on disk, ignored and untracked ones included, against
+// "a glob matches the files git tracks". It stops instead; a file listed by
+// name needs no git and still goes.
+func TestAGlobInARepositoryWithNoGitToAskStops(t *testing.T) {
+	root := t.TempDir()
+	write(t, root, ".git/HEAD", "ref: refs/heads/main\n")
+	write(t, root, ".gitignore", "*.local.md\n")
+	write(t, root, "docs/a.md", "tracked")
+	write(t, root, "docs/secrets.local.md", "ignored: do-not-send")
+	write(t, root, "docs/sub/b.md", "b")
+
+	t.Setenv("PATH", t.TempDir()) // no git, no anything
+
+	for _, from := range []string{root, filepath.Join(root, "docs")} {
+		files, err := contextdocs.Collect(from, config(t, `{"documents": ["**/*.md"]}`))
+		if err == nil || !strings.Contains(err.Error(), "git is needed to tell which files are tracked") {
+			t.Fatalf("from %s: err = %v, files = %q; want a stop", from, err, paths(files))
+		}
+	}
+
+	files, err := contextdocs.Collect(root, config(t, `{"documents": ["docs/a.md"]}`))
+	if err != nil || paths(files) != "docs/a.md" {
+		t.Fatalf("a file listed by name: %v %q", err, paths(files))
+	}
+}
+
+// Outside a repository there is nothing to ask git, with or without it, and
+// a glob takes the files on disk as before.
+func TestAGlobOutsideARepositoryNeedsNoGit(t *testing.T) {
+	root := t.TempDir()
+	for dir := root; ; dir = filepath.Dir(dir) {
+		if _, err := os.Lstat(filepath.Join(dir, ".git")); err == nil {
+			t.Skipf("the temporary directory is inside a repository (%s)", dir)
+		}
+		if filepath.Dir(dir) == dir {
+			break
+		}
+	}
+	write(t, root, "docs/a.md", "a")
+	write(t, root, "docs/b.md", "b")
+
+	t.Setenv("PATH", t.TempDir())
+
+	files, err := contextdocs.Collect(root, config(t, `{"documents": ["docs/*.md"]}`))
+	if err != nil || paths(files) != "docs/a.md docs/b.md" {
+		t.Fatalf("got %v %q", err, paths(files))
+	}
+}
+
 // A link that stays inside the repository is an ordinary way to keep one
 // file under two names, and still works when it is listed by name. A glob
 // never takes a link, wherever it leads.

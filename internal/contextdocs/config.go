@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -137,12 +138,13 @@ func validPattern(pattern string) error {
 		return fmt.Errorf("%q must be relative to the repository root", pattern)
 	}
 	for _, part := range strings.Split(pattern, "/") {
-		switch {
-		case part == "..":
+		if part == ".." {
 			return fmt.Errorf("%q leaves the repository", pattern)
-		case skippedDirs[part]:
-			return fmt.Errorf("%q is inside %s, which is never mirrored", pattern, part)
-		case part != "**" && strings.Contains(part, "**"):
+		}
+		if name, skipped := skippedDir(part); skipped {
+			return fmt.Errorf("%q is inside %s, which is never mirrored", pattern, name)
+		}
+		if part != "**" && strings.Contains(part, "**") {
 			return fmt.Errorf("%q: ** must be a whole path segment, as in docs/**/*.md", pattern)
 		}
 		if _, err := path.Match(part, ""); err != nil {
@@ -157,7 +159,23 @@ func hasMeta(pattern string) bool { return strings.ContainsAny(pattern, "*?[") }
 // skippedDirs are never mirrored, by a glob or by name: version control (its
 // config can hold a CI job's token), this client's own state, and dependency
 // trees nobody means to mirror.
-var skippedDirs = map[string]bool{".git": true, ".fulcrum": true, "node_modules": true, "vendor": true}
+var skippedDirs = []string{".git", ".fulcrum", "node_modules", "vendor"}
+
+// skippedDir reports which of skippedDirs a path segment names. Case is
+// folded: on the file system a Mac uses by default ".GIT" is ".git", and a
+// comparison that told the two apart read .GIT/config. Where the file system
+// does tell them apart, a directory called "Vendor" is left out as well;
+// that is the cheap side to be wrong on.
+func skippedDir(segment string) (string, bool) { return nameAmong(segment, skippedDirs) }
+
+func nameAmong(segment string, names []string) (string, bool) {
+	for _, name := range names {
+		if strings.EqualFold(segment, name) {
+			return name, true
+		}
+	}
+	return "", false
+}
 
 // Collect resolves the config against a repository root. An exact path that
 // does not exist is an error — a listed file that vanished would otherwise be
@@ -174,8 +192,9 @@ var skippedDirs = map[string]bool{".git": true, ".fulcrum": true, "node_modules"
 //     its pattern does not spell out;
 //   - every file, however it was named, is read where its symbolic links
 //     really lead, and that place must be inside the repository and outside
-//     skippedDirs. A committed link to /proc/self/environ would otherwise
-//     publish the job's environment, token included.
+//     skippedDirs, however the directory's name is spelled. A committed link
+//     to /proc/self/environ would otherwise publish the job's environment,
+//     token included.
 func Collect(root string, config *Config) ([]File, error) {
 	absolute, err := filepath.Abs(root)
 	if err != nil {
@@ -246,29 +265,13 @@ func Collect(root string, config *Config) ([]File, error) {
 
 	files := make([]File, 0, len(order))
 	for _, rel := range order {
-		within, err := realPath(realRoot, rel)
+		within, checked, err := realPath(realRoot, rel)
 		if err != nil {
 			return nil, err
 		}
-		tooLarge := func(size int64) error {
-			return fmt.Errorf("%s is %d KB; Fulcrum takes at most %d KB per document", rel, size/1024, MaxDocumentBytes/1024)
-		}
-		// Through the root handle, which refuses to leave the directory even
-		// if a link is swapped in after the check above. The size is asked
-		// first so a file far over the limit is refused without being read.
-		info, err := inside.Stat(within)
+		content, err := readChecked(inside, rel, within, checked)
 		if err != nil {
-			return nil, fmt.Errorf("read %s: %v", rel, err)
-		}
-		if info.Size() > MaxDocumentBytes {
-			return nil, tooLarge(info.Size())
-		}
-		content, err := inside.ReadFile(within)
-		if err != nil {
-			return nil, fmt.Errorf("read %s: %v", rel, err)
-		}
-		if len(content) > MaxDocumentBytes {
-			return nil, tooLarge(int64(len(content)))
+			return nil, err
 		}
 		if !utf8.Valid(content) {
 			return nil, fmt.Errorf("%s is not UTF-8 text", rel)
@@ -279,35 +282,106 @@ func Collect(root string, config *Config) ([]File, error) {
 }
 
 // realPath follows every symbolic link in a listed path and returns where the
-// file really is, relative to the repository root. A link may point at
-// another file in the repository (AGENTS.md → CLAUDE.md is common); one that
-// leads out of it, or into a directory that is never mirrored, is refused by
-// name so the person who listed it learns why.
-func realPath(realRoot, rel string) (string, error) {
+// file really is, relative to the repository root, and what was found there.
+// A link may point at another file in the repository (AGENTS.md → CLAUDE.md
+// is common); one that leads out of it, or into a directory that is never
+// mirrored, is refused by name so the person who listed it learns why.
+func realPath(realRoot, rel string) (string, fs.FileInfo, error) {
 	notAFile := fmt.Errorf("%s is listed but is not a file in this checkout", rel)
 
 	resolved, err := filepath.EvalSymlinks(filepath.Join(realRoot, filepath.FromSlash(rel)))
 	if err != nil {
-		return "", notAFile
+		return "", nil, notAFile
 	}
 	within, err := filepath.Rel(realRoot, resolved)
 	if err != nil || within == ".." || strings.HasPrefix(within, ".."+string(filepath.Separator)) || filepath.IsAbs(within) {
-		return "", fmt.Errorf("%s is a symbolic link out of the repository; only files inside it are mirrored", rel)
+		return "", nil, fmt.Errorf("%s is a symbolic link out of the repository; only files inside it are mirrored", rel)
 	}
-	for _, part := range strings.Split(filepath.ToSlash(within), "/") {
-		if skippedDirs[part] {
-			return "", fmt.Errorf("%s is a symbolic link into %s, which is never mirrored", rel, part)
+	if name, skipped := skippedAncestor(realRoot, within, skippedDirs); skipped {
+		if filepath.ToSlash(within) == path.Clean(rel) {
+			return "", nil, fmt.Errorf("%s is inside %s, which is never mirrored", rel, name)
 		}
+		return "", nil, fmt.Errorf("%s is a symbolic link into %s, which is never mirrored", rel, name)
 	}
-	if info, err := os.Lstat(resolved); err != nil || !info.Mode().IsRegular() {
-		return "", notAFile
+	info, err := os.Lstat(resolved)
+	if err != nil || !info.Mode().IsRegular() {
+		return "", nil, notAFile
 	}
-	return within, nil
+	return within, info, nil
+}
+
+// skippedAncestor reports which of names a resolved path lies in, or is.
+//
+// It asks by name first, folding case. Then it asks the file system: is this
+// directory the same directory as the ".git" beside it? Only the file system
+// knows every spelling it treats as one name. Case is the common one; Unicode
+// normalisation and the code points HFS+ ignores are others, and git has had
+// to refuse each of them in turn.
+func skippedAncestor(realRoot, within string, names []string) (string, bool) {
+	dir := realRoot
+	for _, part := range strings.Split(filepath.ToSlash(within), "/") {
+		if name, skipped := nameAmong(part, names); skipped {
+			return name, true
+		}
+		if here, err := os.Lstat(filepath.Join(dir, part)); err == nil {
+			for _, name := range names {
+				if other, err := os.Lstat(filepath.Join(dir, name)); err == nil && os.SameFile(here, other) {
+					return name, true
+				}
+			}
+		}
+		dir = filepath.Join(dir, part)
+	}
+	return "", false
+}
+
+// readChecked reads a file through the root handle, and only if it is the
+// file realPath looked at.
+//
+// The handle refuses to leave the repository whatever a path component has
+// become since the check. It still follows a link that stays inside, so a
+// link into .git swapped in after the check would be followed; comparing the
+// opened file with the checked one refuses that, and the bytes then come
+// from the handle that was compared. What this does not rule out is a
+// checkout rewritten between realPath's own steps, which takes a process
+// already running in the job.
+func readChecked(inside *os.Root, rel, within string, checked fs.FileInfo) ([]byte, error) {
+	tooLarge := func(size int64) error {
+		return fmt.Errorf("%s is %d KB; Fulcrum takes at most %d KB per document", rel, size/1024, MaxDocumentBytes/1024)
+	}
+	file, err := inside.Open(within)
+	if err != nil {
+		return nil, fmt.Errorf("read %s: %v", rel, err)
+	}
+	defer file.Close()
+
+	opened, err := file.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("read %s: %v", rel, err)
+	}
+	if !opened.Mode().IsRegular() || !os.SameFile(opened, checked) {
+		return nil, fmt.Errorf("%s was replaced by another file while it was being read", rel)
+	}
+	// The size is asked first so a file far over the limit is refused
+	// without being read, and the read stops one byte past the limit in case
+	// the file grew.
+	if opened.Size() > MaxDocumentBytes {
+		return nil, tooLarge(opened.Size())
+	}
+	content, err := io.ReadAll(io.LimitReader(file, MaxDocumentBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("read %s: %v", rel, err)
+	}
+	if len(content) > MaxDocumentBytes {
+		return nil, tooLarge(int64(len(content)))
+	}
+	return content, nil
 }
 
 // candidateFiles lists what a glob may match, slash-separated and relative to
 // the root: the files git tracks when the root is in a git repository, else
-// every regular file on disk. Either way nothing under skippedDirs.
+// every regular file on disk. Either way nothing under skippedDirs. In a git
+// repository with no git to ask, it is an error: see trackedFiles.
 func candidateFiles(root string) ([]string, error) {
 	files, tracked, err := trackedFiles(root)
 	if err != nil {
@@ -329,7 +403,7 @@ func candidateFiles(root string) ([]string, error) {
 
 func underSkippedDir(rel string) bool {
 	for _, part := range strings.Split(rel, "/") {
-		if skippedDirs[part] {
+		if _, skipped := skippedDir(part); skipped {
 			return true
 		}
 	}
@@ -337,10 +411,11 @@ func underSkippedDir(rel string) bool {
 }
 
 // trackedFiles asks git for the files it tracks under root. tracked is false
-// when root is not in a git repository or there is no git to ask. Any other
-// failure is an error rather than a reason to fall back to the disk: a
-// repository git refuses to read (an ownership check, a broken index) must
-// not quietly widen a glob to every file lying in the checkout.
+// when root is not in a git repository. Any other failure is an error rather
+// than a reason to fall back to the disk: a repository git refuses to read
+// (an ownership check, a broken index), or one on a machine with no git at
+// all (a slim CI image), must not quietly widen a glob to every file lying
+// in the checkout.
 func trackedFiles(root string) (files []string, tracked bool, err error) {
 	cmd := exec.Command("git", "-C", root, "ls-files", "-z")
 	cmd.Env = append(os.Environ(), "LC_ALL=C")
@@ -349,7 +424,14 @@ func trackedFiles(root string) (files []string, tracked bool, err error) {
 	out, err := cmd.Output()
 	if err != nil {
 		message := strings.TrimSpace(stderr.String())
-		if errors.Is(err, exec.ErrNotFound) || strings.Contains(message, "not a git repository") {
+		if errors.Is(err, exec.ErrNotFound) {
+			if repository := repositoryAbove(root); repository != "" {
+				return nil, false, fmt.Errorf("git is needed to tell which files are tracked, and it is not on PATH (%s is a git repository). "+
+					"Install git, or list the files by name instead of with a glob", repository)
+			}
+			return nil, false, nil
+		}
+		if strings.Contains(message, "not a git repository") {
 			return nil, false, nil
 		}
 		if first, _, _ := strings.Cut(message, "\n"); first != "" {
@@ -367,6 +449,21 @@ func trackedFiles(root string) (files []string, tracked bool, err error) {
 	return files, true, nil
 }
 
+// repositoryAbove returns the nearest directory at or above dir that holds a
+// .git entry (a directory, or the file a worktree or submodule has), or "".
+func repositoryAbove(dir string) string {
+	for {
+		if _, err := os.Lstat(filepath.Join(dir, ".git")); err == nil {
+			return dir
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return ""
+		}
+		dir = parent
+	}
+}
+
 // filesOnDisk walks the root for regular files. WalkDir does not follow a
 // symbolic link to a directory, and a link to a file is not a regular file.
 func filesOnDisk(root string) ([]string, error) {
@@ -376,7 +473,7 @@ func filesOnDisk(root string) ([]string, error) {
 			return err
 		}
 		if entry.IsDir() {
-			if full != root && skippedDirs[entry.Name()] {
+			if _, skipped := skippedDir(entry.Name()); skipped && full != root {
 				return filepath.SkipDir
 			}
 			return nil

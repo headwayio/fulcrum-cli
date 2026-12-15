@@ -56,9 +56,11 @@ func (a *App) docsPushCmd() *cobra.Command {
 			"Only the repository's own files are read. A glob matches the files git\n" +
 			"tracks, so an ignored or untracked file in the checkout is not sent, and a\n" +
 			"wildcard never matches a name that begins with a dot unless the pattern\n" +
-			"spells the dot out (\".github/*.md\"). A symbolic link is followed only\n" +
-			"when it is listed by its exact path and leads to a file inside the\n" +
-			"repository. Nothing under .git, .fulcrum, node_modules or vendor is sent.\n\n" +
+			"spells the dot out (\".github/*.md\"). In a git repository a glob needs git\n" +
+			"on PATH; without it the push stops, and files listed by name still go. A\n" +
+			"symbolic link is followed only when it is listed by its exact path and\n" +
+			"leads to a file inside the repository. Nothing under .git, .fulcrum,\n" +
+			"node_modules or vendor is sent, however the directory's name is capitalised.\n\n" +
 			"The config (commit it):\n\n" +
 			"  {\n" +
 			"    \"project\": 44,\n" +
@@ -308,10 +310,14 @@ func (a *App) writeContextDocuments(documents []api.ContextDocument, projectID i
 	// Before the first document lands: these are the agency's documents and
 	// the checkout may be a client's, so they must never be one `git add -A`
 	// from a commit. `fulcrum context` has already done this; `docs pull` in
-	// a checkout where it never ran has not.
-	if ignored, err := ensureGitignore(into); err != nil {
-		fmt.Fprintf(a.Stderr, "could not update .gitignore: %v\n", err)
-	} else if ignored {
+	// a checkout where it never ran has not. If the entry cannot be added,
+	// no document is written: a warning above files that are about to be
+	// committed is not the same promise.
+	ignored, err := ensureGitignore(into)
+	if err != nil {
+		return exitf(ExitError, "could not add %s/ to .gitignore, so no document was written: %v", ContextDir, err)
+	}
+	if ignored {
 		fmt.Fprintf(a.Stdout, "added %s/ to .gitignore\n", ContextDir)
 	}
 	display := func(slug string) string { return filepath.Join(ContextDir, contextdocs.Dir, slug+".md") }

@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"time"
 )
 
 // Client talks to one Fulcrum server as one token.
@@ -31,10 +32,44 @@ type Client struct {
 	Version    string
 	HTTPClient *http.Client
 
+	// Timeout bounds one request, from connecting to the last byte of the
+	// answer, when the caller's context carries no deadline of its own. Zero
+	// means DefaultTimeout.
+	Timeout time.Duration
+
 	// rpcID numbers JSON-RPC requests. The server only needs them to
 	// increase within a process; they let a response be matched to its call.
 	rpcID atomic.Int64
 }
+
+// DefaultTimeout is far longer than any answer should take and short enough
+// that a server which accepts a connection and then says nothing ends a CI
+// job in minutes. Without a bound, `fulcrum docs push --yes` on a hung
+// connection holds its job until the job's own limit.
+const DefaultTimeout = 5 * time.Minute
+
+// maxResponseBytes caps what is read of one answer, so a misbehaving server
+// (or something answering in its place) cannot grow this process without
+// limit. The largest real answer is a project's context documents with their
+// content: at most 200 mirrored files of 512 KB, plus what was written in
+// Fulcrum. A variable only so a test can lower it.
+var maxResponseBytes int64 = 256 << 20
+
+// timeoutError is this client's own bound ending a request. It is a
+// transport failure, not a contract *Error, and still reads as a deadline to
+// errors.Is.
+type timeoutError struct {
+	method, path string
+	after        time.Duration
+}
+
+func (e *timeoutError) Error() string {
+	return fmt.Sprintf("%s %s: no answer within %s", e.method, e.path, e.after)
+}
+
+func (e *timeoutError) Unwrap() error { return context.DeadlineExceeded }
+
+func (e *timeoutError) Timeout() bool { return true }
 
 // Error is a non-2xx HTTP response from the server. Contract errors are
 // *Error; anything else (DNS, refused connections, timeouts) surfaces as the
@@ -392,6 +427,106 @@ func (c *Client) PushArchitecture(ctx context.Context, projectID int64, facts ma
 	return receipt, nil
 }
 
+// ContextDocument is one of a project's shared context documents: markdown the
+// team keeps on the project's Context tab. Source is "fulcrum" (edited in the
+// app), "repo" (mirrored read-only from a repository) or "generated" (written
+// by Fulcrum itself, like the project digest). Digest is the SHA-256 of
+// Content, the identity a proposed edit quotes as its base.
+type ContextDocument struct {
+	Slug       string  `json:"slug"`
+	Title      string  `json:"title"`
+	Source     string  `json:"source"`
+	Path       *string `json:"path"`
+	Repository *string `json:"repository"`
+	Commit     *string `json:"commit"`
+	Version    int     `json:"version"`
+	Digest     string  `json:"digest"`
+	UpdatedAt  string  `json:"updated_at"`
+	Content    string  `json:"content"`
+}
+
+// MirrorDocument is one repository file in a mirror push.
+type MirrorDocument struct {
+	Path    string `json:"path"`
+	Title   string `json:"title,omitempty"`
+	Content string `json:"content"`
+}
+
+// MirrorReceipt counts what a mirror push did to the repo-sourced set.
+type MirrorReceipt struct {
+	ProjectID int64 `json:"project_id"`
+	Created   int   `json:"created"`
+	Updated   int   `json:"updated"`
+	Unchanged int   `json:"unchanged"`
+	Archived  int   `json:"archived"`
+}
+
+// ContextProposalReceipt is the response to a proposed context document edit.
+type ContextProposalReceipt struct {
+	ID          int64  `json:"id"`
+	Status      string `json:"status"`
+	Document    string `json:"document"`
+	NewDocument bool   `json:"new_document"`
+	Stale       bool   `json:"stale"`
+}
+
+// ContextDocuments reads every active context document on a project, with
+// content, for writing into a checkout.
+func (c *Client) ContextDocuments(ctx context.Context, projectID int64) ([]ContextDocument, error) {
+	res, err := c.get(ctx, fmt.Sprintf("/api/agent_context/projects/%d/context_documents", projectID), "")
+	if err != nil {
+		return nil, err
+	}
+	var payload struct {
+		Documents []ContextDocument `json:"documents"`
+	}
+	if err := json.Unmarshal(res.Body, &payload); err != nil {
+		return nil, fmt.Errorf("decode context documents: %w", err)
+	}
+	return payload.Documents, nil
+}
+
+// MirrorContextDocuments replaces the project's repo-sourced documents with
+// these files. The server archives any repo document this push no longer
+// names, so the set sent must be the whole set.
+//
+// The set is the project's, not the repository's. A server that knows the
+// one-repository rule refuses a push from a repository other than the one
+// already mirrored unless replaceOthers is set; an older server ignores the
+// field and replaces the set regardless, which is why the caller checks
+// first.
+func (c *Client) MirrorContextDocuments(ctx context.Context, projectID int64, repository, commit string, documents []MirrorDocument, replaceOthers bool) (*MirrorReceipt, error) {
+	receipt := &MirrorReceipt{}
+	payload := map[string]any{"repository": repository, "documents": documents}
+	if commit != "" {
+		payload["commit"] = commit
+	}
+	if replaceOthers {
+		payload["replace_other_repositories"] = true
+	}
+	if err := c.post(ctx, fmt.Sprintf("/api/agent_context/projects/%d/context_documents/mirror", projectID), payload, receipt); err != nil {
+		return nil, err
+	}
+	return receipt, nil
+}
+
+// ProposeContextDocument files an edit for a person to review. document is a
+// slug or title; one that does not exist proposes a new document.
+func (c *Client) ProposeContextDocument(ctx context.Context, projectID int64, document, content, baseDigest, note string) (*ContextProposalReceipt, error) {
+	receipt := &ContextProposalReceipt{}
+	payload := map[string]any{"document": document, "content": content}
+	if baseDigest != "" {
+		payload["base_digest"] = baseDigest
+	}
+	if note != "" {
+		payload["note"] = note
+	}
+	if err := c.post(ctx, fmt.Sprintf("/api/agent_context/projects/%d/context_documents/proposals", projectID), payload, receipt); err != nil {
+		return nil, err
+	}
+	return receipt, nil
+}
+
 // InsecureBaseURL reports whether the base URL sends the token over
 // plaintext HTTP to a non-local host — the one configuration worth a
 // warning on every run.
@@ -650,19 +785,44 @@ func (c *Client) do(req *http.Request, path string) (*DocumentResult, error) {
 	req.Header.Set("User-Agent", fmt.Sprintf("fulcrum/%s (%s/%s)", c.version(), runtime.GOOS, runtime.GOARCH))
 	req.Header.Set("X-Fulcrum-Client", "fulcrum/"+c.version())
 
+	// A deadline the caller set is the caller's to choose; any other request
+	// gets this client's, which covers the body too — it is read below,
+	// before the deadline is released.
+	var bound time.Duration
+	if _, bounded := req.Context().Deadline(); !bounded {
+		bound = c.Timeout
+		if bound <= 0 {
+			bound = DefaultTimeout
+		}
+		ctx, cancel := context.WithTimeout(req.Context(), bound)
+		defer cancel()
+		req = req.WithContext(ctx)
+	}
+	// transport errors stay typed distinctly from *Error by construction
+	transport := func(err error) error {
+		if bound > 0 && errors.Is(err, context.DeadlineExceeded) {
+			return &timeoutError{method: req.Method, path: path, after: bound}
+		}
+		return err
+	}
+
 	httpClient := c.HTTPClient
 	if httpClient == nil {
 		httpClient = http.DefaultClient
 	}
 	resp, err := httpClient.Do(req)
 	if err != nil {
-		return nil, err // transport error: typed distinctly from *Error by construction
+		return nil, transport(err)
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 	if err != nil {
-		return nil, err
+		return nil, transport(err)
+	}
+	if int64(len(body)) > maxResponseBytes {
+		return nil, fmt.Errorf("%s %s answered with more than %d MB; not reading the rest",
+			req.Method, path, maxResponseBytes>>20)
 	}
 
 	switch {

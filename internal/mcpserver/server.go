@@ -77,7 +77,8 @@ func New(ctx context.Context, version string, deps Deps, workingDir, pinDir stri
 	// remote tools all still work, they just have to be told the project.
 	local, _ := projectctx.Resolve(workingDir)
 
-	server := mcp.NewServer(&mcp.Implementation{Name: "fulcrum", Version: version}, nil)
+	server := mcp.NewServer(&mcp.Implementation{Name: "fulcrum", Version: version},
+		&mcp.ServerOptions{Instructions: Instructions(definitions)})
 	bridge := &Server{deps: deps, local: local, pinDir: pinDir}
 
 	for _, definition := range definitions {

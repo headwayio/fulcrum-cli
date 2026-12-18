@@ -31,7 +31,10 @@ func (a *App) mcpInstallCmd() *cobra.Command {
 			"before making a call, and propose a note when a rule is stated, a choice is\n" +
 			"made, or a non-obvious failure is explained. Those are MCP server\n" +
 			"instructions, sent when the harness connects, so nothing is written into\n" +
-			"CLAUDE.md or AGENTS.md for them, and they follow the tools the server has.\n\n" +
+			"CLAUDE.md or AGENTS.md for them, and they follow the tools the server has.\n" +
+			"Among them: record each decision the person makes as a decision note. Claude\n" +
+			"Code's Stop hook backs that up, asking once when the session changed a\n" +
+			"project's plan and wrote no note (FULCRUM_DECISION_PROMPT=off turns it off).\n\n" +
 			"An entry that already exists is left exactly as it is.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {

@@ -36,6 +36,10 @@ type SessionState struct {
 	PostedThrough int    `json:"posted_through"`
 	Feature       string `json:"feature,omitempty"`
 	UpdatedAt     string `json:"updated_at,omitempty"`
+	// DecisionsAskedThrough is how many of the session's plan-changing
+	// Fulcrum calls the Stop hook has already asked the agent to record the
+	// decision behind (see decisions.go).
+	DecisionsAskedThrough int `json:"decisions_asked_through,omitempty"`
 }
 
 // LoadState reads the watermark. Anything unreadable or corrupt is treated as

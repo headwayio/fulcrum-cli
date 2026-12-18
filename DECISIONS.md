@@ -225,3 +225,36 @@ A pin from an older bridge, a reply without a number and the checkout pin
 from `fulcrum work` name no episode; their turns omit the field and the
 server chooses as before. `--dry-run` prints the episode beside the window,
 and lists each turn it would post.
+
+## 2026-12-18 — The Stop hook asks once for the decision behind a plan change
+
+Decisions made with an agent outside the app never reached Fulcrum unless the
+agent happened to write a note, so the in-app chat contradicted them. The
+server now asks for decision notes in its instructions and after each change
+(crows-nest `Mcp::DecisionCapture`), but both rely on the model. The Stop hook
+adds the one part that does not: it reads the transcript, and when a Fulcrum
+call that changed a plan has no note after it, it answers Claude Code with
+`{"decision":"block","reason":…}`, which gives the agent one more step with
+the reason as its instruction.
+
+It reuses the existing Stop hook rather than adding an event, so installs
+already in place get it with the binary. It runs before telemetry and needs
+no pin: most plan work is not on a card. How many plan calls it has asked
+about is kept per session in the telemetry state (`decisions_asked_through`),
+so the same calls never ask twice, and the agent can answer "no decision" and
+be left alone. It never blocks a subagent's stop or a Stop that a hook already
+continued (`stop_hook_active`), and it fails open: a transcript it cannot
+read, or state it cannot save, means no block, because a block it cannot
+remember would repeat every turn.
+
+The plan tools are listed here as well as on the server. A tool missing from
+this list costs a missed reminder, never a wrong one, so the duplication is
+accepted rather than fetched at hook time, which would put a network call in
+every Stop.
+
+PreCompact was considered and left out: Claude Code does not let a PreCompact
+hook give the agent a step, and the Stop that ends the turn that made the
+change comes first anyway. OMP's hook runs after the agent has stopped and
+cannot continue it, so OMP gets the instructions and the server's reminder
+only.
+

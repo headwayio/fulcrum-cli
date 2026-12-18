@@ -47,6 +47,11 @@ func Instructions(definitions []api.ToolDefinition) string {
 			"- Call propose_project_note when the person you work with states a rule (\"always…\", \"never…\"), when a "+
 				"choice between options is made and the reason matters, or when you find the cause of a non-obvious "+
 				"failure. Write it for a teammate who was not there: what, and why.",
+			"- Record each decision the person makes about a project at the time it is made: propose_project_note "+
+				"with kind \"decision\", saying what was decided, why, their own words, and which earlier note it "+
+				"replaces. Other agents and Fulcrum's in-app chat read these notes; they cannot read this conversation. "+
+				"Record decisions and findings, not a transcript: a change to the plan, the cards or their estimates is "+
+				"already visible as data, so a note about one is worth writing for the reason behind it.",
 			"- Facts about one person's machine, setup or preferences stay in your local memory, not in Fulcrum.")
 	}
 	documentProposals := documents && has["propose_context_document_change"]

@@ -37,6 +37,9 @@ type hookPayload struct {
 	AgentTranscriptPath string         `json:"agent_transcript_path"`
 	ToolName            string         `json:"tool_name"`
 	ToolInput           map[string]any `json:"tool_input"`
+	// StopHookActive is Claude Code's flag that this Stop follows a turn a
+	// Stop hook already continued. A hook that blocks again then loops.
+	StopHookActive bool `json:"stop_hook_active"`
 }
 
 // sessionRef names the work the payload is about: the session, or the
@@ -70,12 +73,15 @@ func (a *App) hookStopCmd() *cobra.Command {
 		Use:   "stop",
 		Short: "Record the turns an agent has just finished",
 		Long: "Reads a harness Stop payload on stdin and records the session's turns\n" +
-			"against the card the session is pinned to, or else the checkout's.\n\n" +
+			"against the card the session is pinned to, or else the checkout's. Before\n" +
+			"that, when the session changed a Fulcrum project's plan and has written no\n" +
+			"note since, it asks the agent once to record the decision behind the\n" +
+			"change (" + decisionPromptEnv + "=off turns that off).\n\n" +
 			"A session pin is written when start_work names the session, and is a\n" +
 			"window: only turns that overlap it — from the turn that called\n" +
 			"start_work to the turn that called finish_work — are recorded. Turns\n" +
 			"outside it are passed over for good. The checkout pin has no window.\n\n" +
-			"Does nothing at all when there is no pin: a hook fires on its\n" +
+			"Records no turns when there is no pin: a hook fires on its\n" +
 			"own and cannot ask anybody anything, so with no pin there is no honest\n" +
 			"answer to which card the work belongs to, and guessing would put one\n" +
 			"project's cost on another's card.",
@@ -157,6 +163,10 @@ func (a *App) runHookStop(transcriptFlag, cwdFlag, sessionFlag string, dryRun bo
 	workingDir := firstNonBlank(cwdFlag, payload.CWD)
 	if workingDir == "" {
 		workingDir, _ = os.Getwd()
+	}
+
+	if !dryRun {
+		a.askForDecisions(payload, transcriptPath, sessionRef)
 	}
 
 	if transcriptPath == "" {

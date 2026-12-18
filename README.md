@@ -185,6 +185,31 @@ fulcrum hook stop --dry-run --session <session id> --transcript <file.jsonl> --c
 It prints the card, the pin's window and episode, each turn it would post,
 and their active time and tokens.
 
+## Recording decisions
+
+A change an agent makes to a project's plan through Fulcrum — a phase's
+dates, an estimate, a release — is data that every other agent and
+Fulcrum's in-app chat can read. Why it was made is not: it lives only in the
+conversation that made it. So the bridge's instructions ask the agent to
+record each decision its person makes as a `decision` note at the time, with
+the reason and the person's own words, and the server repeats that after a
+call that changed the plan.
+
+The Stop hook that `fulcrum mcp install` registers for Claude Code is the
+backstop. When the session's transcript shows a Fulcrum call that changed a
+plan, its cards or their estimates, and no `propose_project_note` or
+`revise_note_proposal` after it, the hook keeps the agent going for one more
+step and asks it to record the decision behind the change, or to say none
+was made. It asks once about the same calls, never for a subagent, and never
+again on the step it asked for; if it cannot save that it asked, it does not
+ask. An existing install gets this with the new binary; nothing is
+reinstalled. To turn it off, set `FULCRUM_DECISION_PROMPT=off` in the
+environment the harness runs hooks in.
+
+OMP has no such backstop: its hook runs after the agent has stopped and
+cannot give it another step. OMP sessions get the instructions and the
+server's reminder only.
+
 ## Design commitments
 
 - **Nothing leaves your machine without an explicit confirmation.** Publishing

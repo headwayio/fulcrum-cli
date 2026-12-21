@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"io"
 	"regexp"
+	"strings"
 	"time"
 )
 
@@ -65,31 +66,33 @@ type DecisionScan struct {
 func ScanDecisions(r io.Reader) DecisionScan {
 	var scan DecisionScan
 	seen := map[string]bool{}
+	var log decisionLog
 	reader := bufio.NewReader(r)
 	for {
 		line, err := reader.ReadBytes('\n')
 		if len(line) > 0 {
-			for _, name := range toolCalls(line) {
-				tool := fulcrumName(name)
-				switch {
-				case NoteTools[tool]:
-					scan.Unrecorded = 0
-					scan.Tools = nil
-					seen = map[string]bool{}
-				case PlanTools[tool]:
-					scan.PlanCalls++
-					scan.Unrecorded++
-					if !seen[tool] {
-						seen[tool] = true
-						scan.Tools = append(scan.Tools, tool)
-					}
-				}
-			}
+			log.read(line)
 		}
 		if err != nil {
-			return scan
+			break
 		}
 	}
+	for _, tool := range log.calls {
+		switch {
+		case NoteTools[tool]:
+			scan.Unrecorded = 0
+			scan.Tools = nil
+			seen = map[string]bool{}
+		case PlanTools[tool]:
+			scan.PlanCalls++
+			scan.Unrecorded++
+			if !seen[tool] {
+				seen[tool] = true
+				scan.Tools = append(scan.Tools, tool)
+			}
+		}
+	}
+	return scan
 }
 
 func fulcrumName(name string) string {
@@ -100,31 +103,107 @@ func fulcrumName(name string) string {
 	return match[1]
 }
 
-// toolCalls lists the tool names an assistant record called. Claude Code
-// writes {"type":"tool_use","name":…} content blocks; OMP writes
-// {"type":"toolCall","name":…}.
-func toolCalls(line []byte) []string {
-	var record transcriptRecord
-	if err := json.Unmarshal(line, &record); err != nil || classify(record) != kindAssistant {
-		return nil
-	}
-	if record.Message == nil || len(record.Message.Content) == 0 {
-		return nil
-	}
-	var blocks []struct {
-		Type string `json:"type"`
-		Name string `json:"name"`
-	}
-	if err := json.Unmarshal(record.Message.Content, &blocks); err != nil {
-		return nil
-	}
-	var names []string
-	for _, block := range blocks {
-		if (block.Type == "tool_use" || block.Type == "toolCall") && block.Name != "" {
-			names = append(names, block.Name)
+// Keep call order even when parallel tools finish out of order. A missing
+// result keeps the old behaviour. Only a matching failure or no-op cancels
+// the call. Never keep the arguments or result text in the log.
+type decisionLog struct {
+	calls   []string
+	pending map[string]int
+}
+
+func (l *decisionLog) read(line []byte) {
+	var record struct {
+		Type    string
+		Message struct {
+			Role       string
+			ToolCallID string
+			IsError    bool
+			Content    json.RawMessage
 		}
 	}
-	return names
+	if json.Unmarshal(line, &record) != nil {
+		return
+	}
+	m := record.Message
+	if record.Type == "message" && m.Role == "toolResult" {
+		l.finish(m.ToolCallID, m.IsError, m.Content)
+		return
+	}
+	assistant := record.Type == "assistant" || record.Type == "message" && m.Role == "assistant"
+	if !assistant && record.Type != "user" {
+		return
+	}
+	var blocks []struct {
+		Type, Name, ID   string
+		Input, Arguments map[string]any
+		ToolUseID        string `json:"tool_use_id"`
+		IsError          bool   `json:"is_error"`
+		Content          json.RawMessage
+	}
+	if json.Unmarshal(m.Content, &blocks) != nil {
+		return
+	}
+	for _, b := range blocks {
+		if !assistant && b.Type == "tool_result" {
+			l.finish(b.ToolUseID, b.IsError, b.Content)
+			continue
+		}
+		if !assistant || (b.Type != "tool_use" && b.Type != "toolCall") {
+			continue
+		}
+		tool := fulcrumName(b.Name)
+		args := b.Input
+		if b.Type == "toolCall" {
+			args = b.Arguments
+		}
+		if !NoteTools[tool] && (!PlanTools[tool] || previewOrRead(tool, args)) {
+			continue
+		}
+		if b.ID != "" {
+			if l.pending == nil {
+				l.pending = make(map[string]int)
+			}
+			l.pending[b.ID] = len(l.calls)
+		}
+		l.calls = append(l.calls, tool)
+	}
+}
+
+// Mirror the defaults used by Fulcrum's MCP handlers.
+func previewOrRead(tool string, args map[string]any) bool {
+	switch tool {
+	case "schedule_release":
+		return args["confirm"] != true
+	case "reassign_role":
+		return args["preview"] != false
+	case "update_project_settings":
+		for k, v := range args {
+			if k != "project" && v != nil {
+				return false
+			}
+		}
+		return true
+	default:
+		return args["preview"] == true
+	}
+}
+
+func (l *decisionLog) finish(id string, failed bool, content json.RawMessage) {
+	i, ok := l.pending[id]
+	if !ok {
+		return
+	}
+	delete(l.pending, id)
+	var text string
+	if json.Unmarshal(content, &text) != nil {
+		var blocks []struct{ Text string }
+		if json.Unmarshal(content, &blocks) == nil && len(blocks) > 0 {
+			text = blocks[0].Text
+		}
+	}
+	if failed || strings.HasPrefix(text, "Nothing to change:") || strings.HasPrefix(text, "Nothing to change —") {
+		l.calls[i] = ""
+	}
 }
 
 // DecisionsAskedThrough is how many of a session's plan calls the agent has

@@ -72,3 +72,37 @@ func TestDecisionsAskedNeverMovesBackwards(t *testing.T) {
 		t.Errorf("unknown session: %d", got)
 	}
 }
+
+func TestScanSkipsPreviewsAndSettingsReads(t *testing.T) {
+	for _, tc := range []struct{ tool, apply string }{
+		{"reassign_role", `{"preview":false}`},
+		{"schedule_release", `{"confirm":true}`},
+		{"schedule_project", `{"preview":false}`},
+		{"update_project_settings", `{"scheduling_mode":"parallel"}`},
+	} {
+		for _, call := range []func(string) string{ompCall, func(n string) string { return claudeCall(n) }} {
+			raw := call("mcp__fulcrum__" + tc.tool)
+			preview := `{"project":"12"}`
+			if tc.tool == "schedule_project" {
+				preview = `{"preview":true}`
+			}
+			line := strings.Replace(raw, "{}", preview, 1) + strings.Replace(raw, "{}", tc.apply, 1)
+			if scan := ScanDecisions(strings.NewReader(line)); scan.PlanCalls != 1 || scan.Unrecorded != 1 {
+				t.Errorf("%s: %+v", line, scan)
+			}
+		}
+	}
+}
+
+func TestScanMatchesResultsByID(t *testing.T) {
+	transcript := strings.Replace(claudeCall("mcp__fulcrum__update_feature"), `"id":"t"`, `"id":"a"`, 1) +
+		claudeCall("mcp__fulcrum__set_seat_weeks") +
+		`{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t","content":[{"type":"text","text":"Nothing to change: already there"}]},{"type":"tool_result","tool_use_id":"a","content":"Saved"}]}}` + "\n" +
+		claudeCall("mcp__fulcrum__propose_project_note") +
+		`{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t","is_error":true,"content":"Denied"}]}}` + "\n" +
+		`{"type":"message","message":{"role":"assistant","content":[{"type":"toolCall","id":"b","name":"fulcrum__update_feature","arguments":{}}]}}` + "\n" +
+		`{"type":"message","message":{"role":"toolResult","toolCallId":"b","content":[{"type":"text","text":"Nothing to change — already there"}]}}`
+	if scan := ScanDecisions(strings.NewReader(transcript)); scan.PlanCalls != 1 || scan.Unrecorded != 1 || !reflect.DeepEqual(scan.Tools, []string{"update_feature"}) {
+		t.Errorf("%+v", scan)
+	}
+}

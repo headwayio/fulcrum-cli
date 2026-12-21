@@ -200,7 +200,9 @@ backstop. When the session's transcript shows a Fulcrum call that changed a
 plan, its cards or their estimates, and no `propose_project_note` or
 `revise_note_proposal` after it, the hook keeps the agent going for one more
 step and asks it to record the decision behind the change, or to say none
-was made. It asks once about the same calls, never for a subagent, and never
+was made. Previews and settings reads do not count. When a matching tool
+result is available, errors and “Nothing to change” replies do not count
+either. A failed note cannot clear an earlier change. It asks once about the same calls, never for a subagent, and never
 again on the step it asked for; if it cannot save that it asked, it does not
 ask. An existing install gets this with the new binary; nothing is
 reinstalled. To turn it off, set `FULCRUM_DECISION_PROMPT=off` in the
